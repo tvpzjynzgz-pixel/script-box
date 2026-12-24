@@ -550,3 +550,62 @@ test("frontend api() merges default and per-call headers", async () => {
   assert.match(source, /const \{ headers, \.\.\.rest \} = options;/);
   assert.match(source, /headers: \{ "content-type": "application\/json", "x-app-request": "1", \.\.\.\(headers \|\| \{\}\) \}/);
 });
+
+
+test("streaming body limit: missing/understated Content-Length and oversized streams get 413", async () => {
+  const env = { DB: fakeD1(), SETUP_TOKEN: "test-setup-token" };
+  const bigBody = JSON.stringify({
+    email: "admin@example.com", password: "admin-password-1", pad: "x".repeat(20000),
+  });
+  const baseHeaders = {
+    "content-type": "application/json",
+    "x-app-request": "1",
+    origin: "https://example.test",
+    "sec-fetch-site": "same-origin",
+    "x-setup-token": "test-setup-token",
+  };
+
+  function streamRequest(chunks, extraHeaders = {}) {
+    const stream = new ReadableStream({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk));
+        controller.close();
+      },
+    });
+    return new Request("https://example.test/api/setup", {
+      method: "POST",
+      headers: { ...baseHeaders, ...extraHeaders },
+      body: stream,
+      duplex: "half",
+    });
+  }
+
+  // No Content-Length at all, oversized body in several chunks.
+  let res = await handleRequest(streamRequest([bigBody.slice(0, 8000), bigBody.slice(8000)]), env);
+  assert.equal(res.status, 413);
+
+  // Understated Content-Length: header says 10, body is oversized.
+  res = await handleRequest(streamRequest([bigBody], { "content-length": "10" }), env);
+  assert.equal(res.status, 413);
+
+  // Exactly at the limit is accepted (valid JSON padded to 16384 bytes).
+  const skeleton = JSON.stringify({ email: "admin@example.com", password: "admin-password-1", pad: "" });
+  const exact = JSON.stringify({
+    email: "admin@example.com",
+    password: "admin-password-1",
+    pad: "x".repeat(16384 - skeleton.length),
+  });
+  assert.equal(new TextEncoder().encode(exact).length, 16384);
+  res = await handleRequest(streamRequest([exact.slice(0, 8192), exact.slice(8192)]), env);
+  assert.equal(res.status, 200);
+
+  // One byte over the limit is rejected.
+  const env2 = { DB: fakeD1(), SETUP_TOKEN: "test-setup-token" };
+  const over = JSON.stringify({
+    email: "admin@example.com",
+    password: "admin-password-1",
+    pad: "x".repeat(16385 - skeleton.length),
+  });
+  res = await handleRequest(streamRequest([over]), env2);
+  assert.equal(res.status, 413);
+});

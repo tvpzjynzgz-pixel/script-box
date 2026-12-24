@@ -21,13 +21,34 @@ import {
 export const MAX_BODY_BYTES = 16384;
 export const MAX_PASSWORD_LENGTH = 128;
 
+// Reads the body as a stream and aborts as soon as the limit is exceeded, so
+// a missing or understated Content-Length cannot bypass the cap and an
+// oversized body is never fully buffered.
 async function readJson(request) {
   const declared = Number(request.headers.get("content-length") || 0);
   if (declared > MAX_BODY_BYTES) return { __tooLarge: true };
-  const text = await request.text();
-  if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) return { __tooLarge: true };
+  if (!request.body) return null;
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_BODY_BYTES) {
+      await reader.cancel().catch(() => {});
+      return { __tooLarge: true };
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
   try {
-    return JSON.parse(text);
+    return JSON.parse(new TextDecoder().decode(merged));
   } catch {
     return null;
   }
