@@ -1,0 +1,105 @@
+:root {
+  color-scheme: light dark;
+  --bg: #faf7f2;
+  --surface: #ffffff;
+  --text: #2b2622;
+  --muted: #7a6f66;
+  --accent: #8c4a5b;
+  --border: #e4d9d0;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1d1917;
+    --surface: #2a2421;
+    --text: #f0e8e0;
+    --muted: #b3a69b;
+    --accent: #d99aab;
+    --border: #443a35;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: system-ui, -apple-system, "Hiragino Sans", sans-serif;
+  line-height: 1.6;
+}
+
+.app-header {
+  position: sticky;
+  top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.app-header h1 { font-size: 1.1rem; margin: 0; }
+
+main {
+  max-width: 640px;
+  margin: 0 auto;
+  padding: 16px;
+}
+
+form { display: grid; gap: 12px; }
+label { display: grid; gap: 4px; font-size: 0.9rem; }
+
+input, select, button {
+  font: inherit;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+button { cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+
+.tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+.tabs button { flex: 1; }
+.tabs button[aria-selected="true"] { border-color: var(--accent); color: var(--accent); font-weight: 700; }
+
+.search { grid-template-columns: 1fr 1fr; }
+.search input[type="search"] { grid-column: 1 / -1; }
+
+.script-list { list-style: none; margin: 16px 0; padding: 0; display: grid; gap: 10px; }
+.script-list li {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 14px 16px;
+}
+.script-title { font-weight: 700; font-size: 1.05rem; }
+.script-meta { color: var(--muted); font-size: 0.85rem; }
+.badge {
+  display: inline-block;
+  padding: 0 8px;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  color: var(--accent);
+  font-size: 0.75rem;
+  margin-left: 6px;
+  vertical-align: middle;
+}
+
+.create, #invite-section {
+  margin-top: 24px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 14px 16px;
+}
+.create summary { cursor: pointer; font-weight: 600; }
+.create form { margin-top: 12px; }
+
+.note { color: var(--muted); font-size: 0.9rem; }
+.message { color: #b3261e; min-height: 1.6em; }

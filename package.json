@@ -1,0 +1,9 @@
+{
+  "name": "script-box",
+  "private": true,
+  "scripts": {
+    "dev": "npx wrangler pages dev public --d1 DB=script-box",
+    "test": "node --test tests/api.test.mjs"
+  },
+  "type": "module"
+}
