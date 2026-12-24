@@ -643,3 +643,114 @@ test("oversized stream triggers underlying source cancel()", async () => {
   // The reader stopped shortly after crossing 16KB instead of draining.
   assert.ok(pulls <= 5, `expected few pulls, got ${pulls}`);
 });
+
+async function setupAdmin(env) {
+  const res = await handleRequest(request("/api/setup", {
+    method: "POST",
+    headers: { "x-setup-token": "test-setup-token" },
+    body: { email: "admin@example.com", password: "admin-password-1" },
+  }), env);
+  assert.equal(res.status, 200);
+  return res;
+}
+
+test("parallel login failures from one IP cannot race past the limit", async () => {
+  const env = { DB: fakeD1(), SETUP_TOKEN: "test-setup-token" };
+  await setupAdmin(env);
+
+  // 20 simultaneous wrong-password attempts from the same IP. The attempt is
+  // reserved atomically before verification, so only the first 5 may reach
+  // password verification (401); the rest must be blocked (429).
+  const attempts = await Promise.all(
+    Array.from({ length: 20 }, () => handleRequest(request("/api/login", {
+      method: "POST",
+      headers: { "cf-connecting-ip": "203.0.113.50" },
+      body: { email: "admin@example.com", password: "wrong-password" },
+    }), env)),
+  );
+  const statuses = attempts.map((r) => r.status);
+  assert.equal(statuses.filter((s) => s === 401).length, 5);
+  assert.equal(statuses.filter((s) => s === 429).length, 15);
+  // Blocked attempts wrote nothing; exactly the 5 reservations remain.
+  const rows = env.DB._db.prepare("SELECT COUNT(*) AS n FROM login_attempts").get().n;
+  assert.equal(rows, 5);
+});
+
+test("parallel distributed failures are delayed, not hard-blocked, owner still logs in", async () => {
+  const env = { DB: fakeD1(), SETUP_TOKEN: "test-setup-token" };
+  await setupAdmin(env);
+
+  // 25 simultaneous failures, each from a different IP: no email+IP or IP
+  // limit is hit, so none may be hard-blocked (no owner lockout), but every
+  // attempt is recorded atomically.
+  const attempts = await Promise.all(
+    Array.from({ length: 25 }, (_, i) => handleRequest(request("/api/login", {
+      method: "POST",
+      headers: { "cf-connecting-ip": `203.0.113.${i}` },
+      body: { email: "admin@example.com", password: "wrong-password" },
+    }), env)),
+  );
+  assert.ok(attempts.every((r) => r.status === 401));
+  const rows = env.DB._db.prepare("SELECT COUNT(*) AS n FROM login_attempts").get().n;
+  assert.equal(rows, 25);
+
+  // The owner can still log in from a fresh IP (with the progressive delay).
+  const started = Date.now();
+  const res = await handleRequest(request("/api/login", {
+    method: "POST",
+    headers: { "cf-connecting-ip": "198.51.100.9" },
+    body: { email: "admin@example.com", password: "admin-password-1" },
+  }), env);
+  assert.equal(res.status, 200);
+  assert.ok(Date.now() - started >= 90, "expected a progressive delay");
+});
+
+test("login timing does not reveal whether the account exists", async () => {
+  const env = { DB: fakeD1(), SETUP_TOKEN: "test-setup-token" };
+  await setupAdmin(env);
+  // Disable the account directly to also cover the disabled branch.
+  env.DB._db.prepare("UPDATE users SET status = 'disabled' WHERE email = 'admin@example.com'").run();
+
+  async function timedLogin(email, ip) {
+    const started = Date.now();
+    const res = await handleRequest(request("/api/login", {
+      method: "POST",
+      headers: { "cf-connecting-ip": ip },
+      body: { email, password: "wrong-password" },
+    }), env);
+    assert.equal(res.status, 401);
+    return Date.now() - started;
+  }
+
+  // Warm up, then compare a disabled existing account (real hash) with a
+  // nonexistent account (dummy hash). Both must run a full verification, so
+  // neither may be dramatically faster than the other.
+  await timedLogin("nobody@example.com", "203.0.113.1");
+  const existingMs = await timedLogin("admin@example.com", "203.0.113.2");
+  const missingMs = await timedLogin("nobody@example.com", "203.0.113.3");
+  assert.ok(missingMs >= existingMs * 0.5,
+    `nonexistent account too fast: ${missingMs}ms vs existing ${existingMs}ms`);
+  assert.ok(existingMs >= missingMs * 0.5,
+    `existing account too fast: ${existingMs}ms vs nonexistent ${missingMs}ms`);
+});
+
+test("successful login does not clear reservations made after it started", async () => {
+  const env = { DB: fakeD1(), SETUP_TOKEN: "test-setup-token" };
+  await setupAdmin(env);
+
+  // A failure row timestamped in the future stands in for a parallel attack
+  // reservation made after the owner's login began.
+  const future = new Date(Date.now() + 60000).toISOString();
+  env.DB._db.prepare(
+    "INSERT INTO login_attempts (id, email, ip_hash, success, created_at) VALUES (?, ?, ?, 0, ?)",
+  ).run("future-row", "admin@example.com", "attacker-ip-hash", future);
+
+  const res = await handleRequest(request("/api/login", {
+    method: "POST",
+    headers: { "cf-connecting-ip": "198.51.100.9" },
+    body: { email: "admin@example.com", password: "admin-password-1" },
+  }), env);
+  assert.equal(res.status, 200);
+  const rows = env.DB._db.prepare("SELECT id FROM login_attempts").all();
+  assert.deepEqual(rows.map((r) => r.id), ["future-row"]);
+});
