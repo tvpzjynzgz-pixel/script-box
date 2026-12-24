@@ -17,3 +17,16 @@
 - 既存のものを勝手に削除・上書きしない
 - 台本データそのものはリポジトリに入れない
 - 変更はブランチとプルリクエストで行い、レビューを経てマージする
+
+## 技術構成
+
+Cloudflare Pages + Pages Functions + D1。詳細は `docs/architecture.md` を参照してください。
+
+## ローカル開発
+
+```sh
+npm test   # APIのテスト
+npm run dev  # Wranglerでローカル起動（ローカルD1使用）
+```
+
+デプロイ手順と初期管理者の作成方法は `docs/architecture.md` にあります。

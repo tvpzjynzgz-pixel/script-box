@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>婀娜夢台本置き場</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="app-header">
+    <h1>婀娜夢台本置き場</h1>
+    <div id="header-actions" hidden>
+      <span id="current-user"></span>
+      <button id="logout" type="button">ログアウト</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="setup-view" hidden>
+      <h2>初期設定</h2>
+      <p class="note">最初の管理者アカウントを作成します。セットアップトークンはCloudflare側で設定した値です。</p>
+      <form id="setup-form">
+        <label>セットアップトークン<input name="setup_token" type="password" autocomplete="off" required></label>
+        <label>表示名<input name="display_name" maxlength="50" placeholder="管理者"></label>
+        <label>メールアドレス<input name="email" type="email" autocomplete="email" required></label>
+        <label>パスワード（10文字以上）<input name="password" type="password" autocomplete="new-password" minlength="10" required></label>
+        <button class="primary" type="submit">管理者を作成する</button>
+      </form>
+    </section>
+
+    <section id="auth-view" hidden>
+      <div class="tabs" role="tablist">
+        <button id="tab-login" type="button" aria-selected="true">ログイン</button>
+        <button id="tab-register" type="button" aria-selected="false">招待コードで登録</button>
+      </div>
+
+      <form id="login-form">
+        <label>メールアドレス<input name="email" type="email" autocomplete="email" required></label>
+        <label>パスワード<input name="password" type="password" autocomplete="current-password" required></label>
+        <button class="primary" type="submit">ログイン</button>
+      </form>
+
+      <form id="register-form" hidden>
+        <label>招待コード<input name="invite_code" autocomplete="off" required></label>
+        <label>表示名<input name="display_name" maxlength="50" placeholder="メンバー"></label>
+        <label>メールアドレス<input name="email" type="email" autocomplete="email" required></label>
+        <label>パスワード（10文字以上）<input name="password" type="password" autocomplete="new-password" minlength="10" required></label>
+        <button class="primary" type="submit">登録して始める</button>
+      </form>
+      <p class="note">招待されたメンバー専用です。一般向けの自由登録はありません。</p>
+    </section>
+
+    <section id="list-view" hidden>
+      <form id="search-form" class="search">
+        <input name="q" type="search" placeholder="題名で検索" aria-label="題名で検索">
+        <input name="genre" placeholder="ジャンル" aria-label="ジャンル">
+        <input name="cast_count" type="number" min="0" inputmode="numeric" placeholder="出演人数" aria-label="出演人数">
+        <button type="submit">絞り込む</button>
+      </form>
+
+      <ul id="script-list" class="script-list"></ul>
+      <p id="empty-message" class="note" hidden>台本がまだありません。</p>
+
+      <details class="create">
+        <summary>台本を新規作成</summary>
+        <form id="create-form">
+          <label>題名<input name="title" maxlength="200" required></label>
+          <label>ジャンル<input name="genre" maxlength="50"></label>
+          <label>出演人数<input name="cast_count" type="number" min="0" value="0"></label>
+          <label>状態
+            <select name="status">
+              <option value="draft">下書き（自分だけ）</option>
+              <option value="published">公開（全メンバー）</option>
+            </select>
+          </label>
+          <button class="primary" type="submit">作成する</button>
+        </form>
+      </details>
+
+      <section id="invite-section" hidden>
+        <h2>メンバー招待（管理者）</h2>
+        <button id="create-invite" type="button">招待コードを発行（7日間有効）</button>
+        <p id="invite-result" class="note" role="status"></p>
+      </section>
+    </section>
+
+    <p id="message" class="message" role="alert"></p>
+  </main>
+
+  <script src="/app.js" type="module"></script>
+</body>
+</html>

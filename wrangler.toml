@@ -1,0 +1,11 @@
+name = "script-box"
+pages_build_output_dir = "public"
+compatibility_date = "2026-12-25"
+
+# D1データベース作成後に database_id を置き換えること。
+# 手順は docs/architecture.md を参照。
+[[d1_databases]]
+binding = "DB"
+database_name = "script-box"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "migrations"
