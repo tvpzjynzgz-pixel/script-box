@@ -11,6 +11,7 @@ import {
   readCookie,
   sessionCookie,
   sha256Hex,
+  storedIterations,
   verifyPassword,
   PBKDF2_ITERATIONS,
   SESSION_COOKIE,
@@ -26,19 +27,18 @@ async function readJson(request) {
 }
 
 // CSRF protection for mutations:
-// - Origin, when present, must match this host.
+// - Origin is required and must exactly match this origin. A missing Origin
+//   is rejected, including for the setup endpoint.
 // - Sec-Fetch-Site, when present, must not be cross-site.
 // - A custom header is required; cross-site forms cannot set one, and
 //   cross-site fetch with one triggers a CORS preflight we never approve.
-// The setup endpoint is exempt because it requires its own secret header.
 function checkMutation(request) {
   const origin = request.headers.get("origin");
-  if (origin) {
-    try {
-      if (new URL(origin).host !== new URL(request.url).host) return false;
-    } catch {
-      return false;
-    }
+  if (!origin) return false;
+  try {
+    if (new URL(origin).origin !== new URL(request.url).origin) return false;
+  } catch {
+    return false;
   }
   const fetchSite = request.headers.get("sec-fetch-site");
   if (fetchSite && !["same-origin", "same-site", "none"].includes(fetchSite)) return false;
@@ -47,8 +47,9 @@ function checkMutation(request) {
 }
 
 const LOGIN_WINDOW_MINUTES = 15;
-const LOGIN_MAX_FAILURES = 5;
-const LOGIN_MAX_FAILURES_PER_IP = 20;
+const LOGIN_MAX_FAILURES = 5; // per email + IP
+const LOGIN_MAX_FAILURES_PER_IP = 20; // per IP, all emails
+const LOGIN_MAX_FAILURES_PER_EMAIL = 20; // per email, all IPs (multi-IP attacks)
 
 async function clientIpHash(request) {
   const ip = request.headers.get("cf-connecting-ip") || "unknown";
@@ -58,26 +59,39 @@ async function clientIpHash(request) {
 async function loginBlocked(request, env, email) {
   const since = new Date(Date.now() - LOGIN_WINDOW_MINUTES * 60000).toISOString();
   const ipHash = await clientIpHash(request);
-  const byEmail = await env.DB.prepare(
-    `SELECT COUNT(*) AS n FROM login_attempts
-     WHERE email = ? AND ip_hash = ? AND success = 0 AND created_at > ?
-       AND created_at > COALESCE(
-         (SELECT MAX(created_at) FROM login_attempts WHERE email = ? AND success = 1), '')`,
-  ).bind(email, ipHash, since, email).first();
-  if (byEmail.n >= LOGIN_MAX_FAILURES) return true;
-  const byIp = await env.DB.prepare(
-    "SELECT COUNT(*) AS n FROM login_attempts WHERE ip_hash = ? AND success = 0 AND created_at > ?",
-  ).bind(ipHash, since).first();
-  return byIp.n >= LOGIN_MAX_FAILURES_PER_IP;
+  // One query covers all three counters to limit D1 reads.
+  const row = await env.DB.prepare(
+    `SELECT
+       SUM(CASE WHEN email = ? AND ip_hash = ? THEN 1 ELSE 0 END) AS by_email_ip,
+       SUM(CASE WHEN ip_hash = ? THEN 1 ELSE 0 END) AS by_ip,
+       SUM(CASE WHEN email = ? THEN 1 ELSE 0 END) AS by_email
+     FROM login_attempts
+     WHERE success = 0 AND created_at > ? AND (email = ? OR ip_hash = ?)`,
+  ).bind(email, ipHash, ipHash, email, since, email, ipHash).first();
+  return (row.by_email_ip || 0) >= LOGIN_MAX_FAILURES
+    || (row.by_ip || 0) >= LOGIN_MAX_FAILURES_PER_IP
+    || (row.by_email || 0) >= LOGIN_MAX_FAILURES_PER_EMAIL;
 }
 
-async function recordLoginAttempt(request, env, email, success) {
+// Write policy (D1 free-tier write budget):
+// - A failed login writes exactly one row. Blocked attempts write nothing,
+//   because loginBlocked() runs before any recording.
+// - A successful login deletes that email's failure rows (one write) instead
+//   of inserting a success row, and resets the counters.
+// - Cleanup of old rows runs only occasionally, not on every attempt.
+async function recordLoginFailure(request, env, email) {
   await env.DB.prepare(
-    "INSERT INTO login_attempts (id, email, ip_hash, success, created_at) VALUES (?, ?, ?, ?, ?)",
-  ).bind(crypto.randomUUID(), email, await clientIpHash(request), success ? 1 : 0, nowIso()).run();
-  // Opportunistic cleanup so the table stays small on the free tier.
-  const cutoff = new Date(Date.now() - 86400000).toISOString();
-  await env.DB.prepare("DELETE FROM login_attempts WHERE created_at < ?").bind(cutoff).run();
+    "INSERT INTO login_attempts (id, email, ip_hash, success, created_at) VALUES (?, ?, ?, 0, ?)",
+  ).bind(crypto.randomUUID(), email, await clientIpHash(request), nowIso()).run();
+  if (Math.random() < 0.02) {
+    const cutoff = new Date(Date.now() - 86400000).toISOString();
+    await env.DB.prepare("DELETE FROM login_attempts WHERE created_at < ?").bind(cutoff).run();
+  }
+}
+
+async function clearLoginFailures(env, email) {
+  await env.DB.prepare("DELETE FROM login_attempts WHERE email = ? AND success = 0")
+    .bind(email).run();
 }
 
 async function currentUser(request, env) {
@@ -132,19 +146,43 @@ export async function handleRequest(request, env) {
   const method = request.method;
 
   if (!env.DB) return error("データベースが未設定です", 503);
-  if (method !== "GET" && path !== "/setup" && !checkMutation(request)) return error("不正なリクエストです", 403);
+  if (method !== "GET" && !checkMutation(request)) return error("不正なリクエストです", 403);
 
-  // First-admin bootstrap. Requires the SETUP_TOKEN secret and an empty users table.
+  if (method === "GET" && path === "/setup-status") {
+    const claim = await env.DB.prepare(
+      "SELECT value FROM app_state WHERE key = 'setup_done'",
+    ).first();
+    return json({ needs_setup: !claim });
+  }
+
+  // First-admin bootstrap. Requires the SETUP_TOKEN secret. The setup claim is
+  // inserted atomically (primary-key conflict loses), so concurrent setup
+  // requests cannot both create an admin.
   if (method === "POST" && path === "/setup") {
     if (!env.SETUP_TOKEN || request.headers.get("x-setup-token") !== env.SETUP_TOKEN) {
       return error("セットアップトークンが正しくありません", 403);
     }
-    const count = await env.DB.prepare("SELECT COUNT(*) AS n FROM users").first();
-    if (count.n > 0) return error("すでに初期設定済みです", 409);
     const body = await readJson(request);
     const invalid = validateCredentials(body);
     if (invalid) return error(invalid);
-    const user = await createUser(env, { ...body, displayName: body.display_name, role: "admin" });
+    let claim;
+    try {
+      claim = await env.DB.prepare(
+        "INSERT INTO app_state (key, value, created_at) VALUES ('setup_done', '1', ?)",
+      ).bind(nowIso()).run();
+    } catch {
+      return error("すでに初期設定済みです", 409);
+    }
+    if (!claim.meta || claim.meta.changes !== 1) {
+      return error("すでに初期設定済みです", 409);
+    }
+    let user;
+    try {
+      user = await createUser(env, { ...body, displayName: body.display_name, role: "admin" });
+    } catch (err) {
+      await env.DB.prepare("DELETE FROM app_state WHERE key = 'setup_done'").run();
+      throw err;
+    }
     return startSession(request, env, user);
   }
 
@@ -195,13 +233,12 @@ export async function handleRequest(request, env) {
     const user = await env.DB.prepare("SELECT * FROM users WHERE email = ?")
       .bind(email).first();
     if (!user || user.status !== "active" || !(await verifyPassword(body.password, user.password_hash))) {
-      await recordLoginAttempt(request, env, email, false);
+      await recordLoginFailure(request, env, email);
       return error("メールアドレスかパスワードが正しくありません", 401);
     }
-    await recordLoginAttempt(request, env, email, true);
+    await clearLoginFailures(env, email);
     // Transparently upgrade older hashes to the current iteration count.
-    const storedIterations = Number(String(user.password_hash).split("$")[1]);
-    if (storedIterations < PBKDF2_ITERATIONS) {
+    if (storedIterations(user.password_hash) < PBKDF2_ITERATIONS) {
       await env.DB.prepare("UPDATE users SET password_hash = ? WHERE id = ?")
         .bind(await hashPassword(body.password), user.id).run();
     }
@@ -255,6 +292,22 @@ export async function handleRequest(request, env) {
     await env.DB.prepare("UPDATE invites SET revoked_at = ? WHERE id = ? AND used_at IS NULL")
       .bind(nowIso(), inviteMatch[1]).run();
     return json({ ok: true });
+  }
+
+  const memberMatch = path.match(/^\/members\/([^/]+)\/(disable|enable)$/);
+  if (memberMatch && method === "POST") {
+    if (user.role !== "admin") return error("管理者のみ操作できます", 403);
+    const targetId = memberMatch[1];
+    if (targetId === user.id) return error("自分自身は停止できません", 400);
+    const status = memberMatch[2] === "disable" ? "disabled" : "active";
+    const result = await env.DB.prepare(
+      "UPDATE users SET status = ?, updated_at = ? WHERE id = ?",
+    ).bind(status, nowIso(), targetId).run();
+    if (!result.meta || result.meta.changes !== 1) return error("メンバーが見つかりません", 404);
+    if (status === "disabled") {
+      await env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(targetId).run();
+    }
+    return json({ ok: true, status });
   }
 
   if (path === "/scripts" && method === "GET") {

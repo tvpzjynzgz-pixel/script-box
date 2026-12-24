@@ -16,6 +16,18 @@
   </header>
 
   <main>
+    <section id="setup-view" hidden>
+      <h2>初期設定</h2>
+      <p class="note">最初の管理者アカウントを作成します。セットアップトークンはCloudflare側で設定した値です。</p>
+      <form id="setup-form">
+        <label>セットアップトークン<input name="setup_token" type="password" autocomplete="off" required></label>
+        <label>表示名<input name="display_name" maxlength="50" placeholder="管理者"></label>
+        <label>メールアドレス<input name="email" type="email" autocomplete="email" required></label>
+        <label>パスワード（10文字以上）<input name="password" type="password" autocomplete="new-password" minlength="10" required></label>
+        <button class="primary" type="submit">管理者を作成する</button>
+      </form>
+    </section>
+
     <section id="auth-view" hidden>
       <div class="tabs" role="tablist">
         <button id="tab-login" type="button" aria-selected="true">ログイン</button>

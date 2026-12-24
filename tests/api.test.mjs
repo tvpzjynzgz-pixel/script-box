@@ -8,10 +8,11 @@ import { handleRequest } from "../functions/api/[[path]].js";
 // Minimal D1-compatible adapter over node:sqlite for local tests.
 function fakeD1() {
   const db = new DatabaseSync(":memory:");
-  for (const file of ["0001_init.sql", "0002_login_attempts.sql"]) {
+  for (const file of ["0001_init.sql", "0002_login_attempts.sql", "0003_app_state.sql"]) {
     db.exec(readFileSync(new URL(`../migrations/${file}`, import.meta.url), "utf8"));
   }
   return {
+    _db: db,
     prepare(sql) {
       const statement = db.prepare(sql);
       let binds = [];
@@ -165,12 +166,12 @@ test("invite-only flow: setup, invite, register, login, script list visibility",
 });
 
 
-test("password hashing uses the Workers maximum iteration count", async () => {
+test("password hashing reaches the OWASP iteration count via chaining", async () => {
   const { hashPassword, verifyPassword, PBKDF2_ITERATIONS } =
     await import("../functions/_lib/core.js");
-  assert.equal(PBKDF2_ITERATIONS, 100000);
+  assert.equal(PBKDF2_ITERATIONS, 600000);
   const stored = await hashPassword("correct horse battery");
-  assert.match(stored, /^pbkdf2-sha256\$100000\$/);
+  assert.match(stored, /^pbkdf2-sha256-chain\$600000\$/);
   assert.equal(await verifyPassword("correct horse battery", stored), true);
   assert.equal(await verifyPassword("wrong", stored), false);
 });
@@ -267,4 +268,182 @@ test("mutations require same-origin and the custom header (CSRF)", async () => {
     body: { title: "正規投稿", status: "published" },
   }), env);
   assert.equal(res.status, 201);
+});
+
+
+test("malformed stored hashes are rejected without throwing", async () => {
+  const { verifyPassword, hashPassword } = await import("../functions/_lib/core.js");
+  const good = await hashPassword("correct horse battery");
+  const [algo, iter, salt, hash] = good.split("$");
+  const cases = [
+    "",
+    "not-a-hash",
+    `${algo}$${iter}$${salt}`, // missing part
+    `${algo}$abc$${salt}$${hash}`, // non-numeric iterations
+    `${algo}$99999999$${salt}$${hash}`, // iterations above cap
+    `${algo}$${iter}$AAAA$${hash}`, // salt too short
+    `${algo}$${iter}$${salt}$AAAA`, // hash too short
+    `${algo}$${iter}$${salt.slice(0, -2)}!!$${hash}`, // invalid base64url
+    `${algo}$${iter}$${salt}$${hash}=`, // padded encoding
+    `argon2id$${iter}$${salt}$${hash}`, // unknown algorithm
+    `pbkdf2-sha256$200000$${salt}$${hash}`, // legacy above stage cap
+  ];
+  for (const stored of cases) {
+    assert.equal(await verifyPassword("correct horse battery", stored), false, stored);
+  }
+  assert.equal(await verifyPassword("correct horse battery", good), true);
+});
+
+test("mutations without Origin are rejected, including setup", async () => {
+  const env = { DB: fakeD1(), SETUP_TOKEN: "test-setup-token" };
+  const noOrigin = new Request("https://example.test/api/setup", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-app-request": "1", "x-setup-token": "test-setup-token" },
+    body: JSON.stringify({ email: "admin@example.com", password: "admin-password-1" }),
+  });
+  let res = await handleRequest(noOrigin, env);
+  assert.equal(res.status, 403);
+
+  // Same request with an exact Origin succeeds.
+  res = await handleRequest(request("/api/setup", {
+    method: "POST",
+    headers: { "x-setup-token": "test-setup-token" },
+    body: { email: "admin@example.com", password: "admin-password-1" },
+  }), env);
+  assert.equal(res.status, 200);
+});
+
+test("concurrent first-admin setup creates exactly one admin", async () => {
+  const env = { DB: fakeD1(), SETUP_TOKEN: "test-setup-token" };
+  const attempts = await Promise.all([
+    handleRequest(request("/api/setup", {
+      method: "POST",
+      headers: { "x-setup-token": "test-setup-token" },
+      body: { email: "a@example.com", password: "admin-password-1" },
+    }), env),
+    handleRequest(request("/api/setup", {
+      method: "POST",
+      headers: { "x-setup-token": "test-setup-token" },
+      body: { email: "b@example.com", password: "admin-password-1" },
+    }), env),
+  ]);
+  assert.deepEqual(attempts.map((r) => r.status).sort(), [200, 409]);
+  const count = env.DB._db.prepare("SELECT COUNT(*) AS n FROM users").get();
+  assert.equal(count.n, 1);
+});
+
+test("multi-IP login attacks are limited per email and blocked attempts do not write", async () => {
+  const env = { DB: fakeD1(), SETUP_TOKEN: "test-setup-token" };
+  let res = await handleRequest(request("/api/setup", {
+    method: "POST",
+    headers: { "x-setup-token": "test-setup-token" },
+    body: { email: "admin@example.com", password: "admin-password-1" },
+  }), env);
+  assert.equal(res.status, 200);
+
+  // 20 failures from 20 different IPs: no single IP hits its own limit.
+  for (let i = 0; i < 20; i++) {
+    res = await handleRequest(request("/api/login", {
+      method: "POST",
+      headers: { "cf-connecting-ip": `203.0.113.${i}` },
+      body: { email: "admin@example.com", password: "wrong-password" },
+    }), env);
+    assert.equal(res.status, 401);
+  }
+  const rowsBefore = env.DB._db.prepare("SELECT COUNT(*) AS n FROM login_attempts").get().n;
+  assert.equal(rowsBefore, 20);
+
+  // The per-email cap now blocks even a fresh IP with the correct password,
+  // and blocked attempts add no rows (D1 write protection).
+  for (let i = 0; i < 3; i++) {
+    res = await handleRequest(request("/api/login", {
+      method: "POST",
+      headers: { "cf-connecting-ip": "198.51.100.9" },
+      body: { email: "admin@example.com", password: "admin-password-1" },
+    }), env);
+    assert.equal(res.status, 429);
+  }
+  const rowsAfter = env.DB._db.prepare("SELECT COUNT(*) AS n FROM login_attempts").get().n;
+  assert.equal(rowsAfter, rowsBefore);
+});
+
+test("successful login clears failure counters", async () => {
+  const env = { DB: fakeD1(), SETUP_TOKEN: "test-setup-token" };
+  let res = await handleRequest(request("/api/setup", {
+    method: "POST",
+    headers: { "x-setup-token": "test-setup-token" },
+    body: { email: "admin@example.com", password: "admin-password-1" },
+  }), env);
+  assert.equal(res.status, 200);
+
+  for (let round = 0; round < 2; round++) {
+    for (let i = 0; i < 4; i++) {
+      res = await handleRequest(request("/api/login", {
+        method: "POST",
+        body: { email: "admin@example.com", password: "wrong-password" },
+      }), env);
+      assert.equal(res.status, 401);
+    }
+    res = await handleRequest(request("/api/login", {
+      method: "POST",
+      body: { email: "admin@example.com", password: "admin-password-1" },
+    }), env);
+    assert.equal(res.status, 200);
+  }
+});
+
+test("admin can disable and re-enable a member; disabled member loses access", async () => {
+  const env = { DB: fakeD1(), SETUP_TOKEN: "test-setup-token" };
+  let res = await handleRequest(request("/api/setup", {
+    method: "POST",
+    headers: { "x-setup-token": "test-setup-token" },
+    body: { email: "admin@example.com", password: "admin-password-1" },
+  }), env);
+  const adminCookie = sessionCookie(res);
+  const admin = (await res.clone().json()).user;
+
+  res = await handleRequest(request("/api/invites", {
+    method: "POST", cookie: adminCookie, body: {},
+  }), env);
+  const { invite } = await res.json();
+  res = await handleRequest(request("/api/register", {
+    method: "POST",
+    body: { invite_code: invite.code, email: "member@example.com", password: "member-password-1" },
+  }), env);
+  const memberCookie = sessionCookie(res);
+  const member = (await res.clone().json()).user;
+
+  // Members cannot disable anyone, and admins cannot disable themselves.
+  res = await handleRequest(request(`/api/members/${admin.id}/disable`, {
+    method: "POST", cookie: memberCookie, body: {},
+  }), env);
+  assert.equal(res.status, 403);
+  res = await handleRequest(request(`/api/members/${admin.id}/disable`, {
+    method: "POST", cookie: adminCookie, body: {},
+  }), env);
+  assert.equal(res.status, 400);
+
+  res = await handleRequest(request(`/api/members/${member.id}/disable`, {
+    method: "POST", cookie: adminCookie, body: {},
+  }), env);
+  assert.equal(res.status, 200);
+
+  // Existing session and fresh login are both rejected while disabled.
+  res = await handleRequest(request("/api/me", { cookie: memberCookie }), env);
+  assert.equal(res.status, 401);
+  res = await handleRequest(request("/api/login", {
+    method: "POST",
+    body: { email: "member@example.com", password: "member-password-1" },
+  }), env);
+  assert.equal(res.status, 401);
+
+  res = await handleRequest(request(`/api/members/${member.id}/enable`, {
+    method: "POST", cookie: adminCookie, body: {},
+  }), env);
+  assert.equal(res.status, 200);
+  res = await handleRequest(request("/api/login", {
+    method: "POST",
+    body: { email: "member@example.com", password: "member-password-1" },
+  }), env);
+  assert.equal(res.status, 200);
 });

@@ -150,9 +150,33 @@ $("#create-invite").addEventListener("click", async () => {
   }
 });
 
+$("#setup-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  showMessage();
+  const body = Object.fromEntries(new FormData(event.target).entries());
+  const token = body.setup_token;
+  delete body.setup_token;
+  try {
+    const { user } = await api("/api/setup", {
+      method: "POST",
+      headers: { "x-setup-token": token },
+      body: JSON.stringify(body),
+    });
+    $("#setup-view").hidden = true;
+    await showApp(user);
+  } catch (err) {
+    showMessage(err.message);
+  }
+});
+
 try {
   const { user } = await api("/api/me");
   await showApp(user);
 } catch {
-  showAuth();
+  const { needs_setup } = await api("/api/setup-status").catch(() => ({ needs_setup: false }));
+  if (needs_setup) {
+    $("#setup-view").hidden = false;
+  } else {
+    showAuth();
+  }
 }

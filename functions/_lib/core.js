@@ -2,11 +2,15 @@
 
 export const SESSION_COOKIE = "session";
 export const SESSION_DAYS = 30;
-// Cloudflare Workers (workerd) caps PBKDF2 iterations at 100,000 in WebCrypto,
-// so this is the maximum available on the free stack. OWASP recommends more for
-// PBKDF2-HMAC-SHA256; the login rate limit compensates in part. Revisit if the
-// runtime cap or hosting changes.
-export const PBKDF2_ITERATIONS = 100000;
+// OWASP recommends 600,000 iterations for PBKDF2-HMAC-SHA256, but Cloudflare
+// Workers (workerd) caps a single WebCrypto PBKDF2 call at 100,000. We chain
+// six standard PBKDF2 stages (each stage's output feeds the next) so the total
+// work factor reaches 600,000 without relying on the login rate limit.
+// See docs/architecture.md for the alternatives that were evaluated.
+export const PBKDF2_ITERATIONS = 600000;
+export const PBKDF2_STAGE_MAX = 100000;
+export const SALT_BYTES = 16;
+export const HASH_BYTES = 32;
 
 const encoder = new TextEncoder();
 
@@ -45,31 +49,80 @@ export async function sha256Hex(text) {
 }
 
 export async function hashPassword(password) {
-  const salt = new Uint8Array(16);
+  const salt = new Uint8Array(SALT_BYTES);
   crypto.getRandomValues(salt);
-  const hash = await derive(password, salt, PBKDF2_ITERATIONS);
-  return `pbkdf2-sha256$${PBKDF2_ITERATIONS}$${base64Url(salt)}$${base64Url(hash)}`;
+  const hash = await deriveChained(password, salt, PBKDF2_ITERATIONS);
+  return `pbkdf2-sha256-chain$${PBKDF2_ITERATIONS}$${base64Url(salt)}$${base64Url(hash)}`;
+}
+
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+
+function decodeStrict(text, expectedBytes) {
+  if (typeof text !== "string" || !BASE64URL_RE.test(text)) return null;
+  let bytes;
+  try {
+    bytes = fromBase64Url(text);
+  } catch {
+    return null;
+  }
+  if (bytes.length !== expectedBytes) return null;
+  // Reject non-canonical encodings (e.g. padded or aliased forms).
+  if (base64Url(bytes) !== text) return null;
+  return bytes;
 }
 
 export async function verifyPassword(password, stored) {
   const parts = String(stored || "").split("$");
-  if (parts.length !== 4 || parts[0] !== "pbkdf2-sha256") return false;
-  const iterations = Number(parts[1]);
-  if (!Number.isInteger(iterations) || iterations < 1 || iterations > 100000) return false;
-  const expected = fromBase64Url(parts[3]);
-  const actual = await derive(password, fromBase64Url(parts[2]), iterations);
-  if (actual.length !== expected.length) return false;
+  if (parts.length !== 4) return false;
+  const [algorithm, iterationText, saltText, hashText] = parts;
+  if (!/^\d+$/.test(iterationText)) return false;
+  const iterations = Number(iterationText);
+  const salt = decodeStrict(saltText, SALT_BYTES);
+  const expected = decodeStrict(hashText, HASH_BYTES);
+  if (!salt || !expected) return false;
+
+  let actual;
+  if (algorithm === "pbkdf2-sha256-chain") {
+    if (iterations < PBKDF2_STAGE_MAX || iterations > PBKDF2_ITERATIONS) return false;
+    actual = await deriveChained(password, salt, iterations);
+  } else if (algorithm === "pbkdf2-sha256") {
+    // Legacy single-stage hashes, accepted only so login can rehash them.
+    if (iterations < 1 || iterations > PBKDF2_STAGE_MAX) return false;
+    actual = await derive(password, salt, iterations);
+  } else {
+    return false;
+  }
   let diff = 0;
   for (let i = 0; i < actual.length; i++) diff |= actual[i] ^ expected[i];
   return diff === 0;
 }
 
+export function storedIterations(stored) {
+  const parts = String(stored || "").split("$");
+  if (parts.length !== 4 || !/^\d+$/.test(parts[1])) return 0;
+  return Number(parts[1]);
+}
+
+async function deriveChained(password, salt, totalIterations) {
+  let input = password;
+  let remaining = totalIterations;
+  let output = null;
+  while (remaining > 0) {
+    const stage = Math.min(remaining, PBKDF2_STAGE_MAX);
+    output = await derive(input, salt, stage);
+    input = output;
+    remaining -= stage;
+  }
+  return output;
+}
+
 async function derive(password, salt, iterations) {
-  const key = await crypto.subtle.importKey("raw", encoder.encode(password), "PBKDF2", false, ["deriveBits"]);
+  const material = typeof password === "string" ? encoder.encode(password) : password;
+  const key = await crypto.subtle.importKey("raw", material, "PBKDF2", false, ["deriveBits"]);
   const bits = await crypto.subtle.deriveBits(
     { name: "PBKDF2", hash: "SHA-256", salt, iterations },
     key,
-    256,
+    HASH_BYTES * 8,
   );
   return new Uint8Array(bits);
 }
