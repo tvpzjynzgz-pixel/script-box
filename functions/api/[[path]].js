@@ -18,18 +18,29 @@ import {
   SESSION_DAYS,
 } from "../_lib/core.js";
 
+export const MAX_BODY_BYTES = 16384;
+export const MAX_PASSWORD_LENGTH = 128;
+
 async function readJson(request) {
+  const declared = Number(request.headers.get("content-length") || 0);
+  if (declared > MAX_BODY_BYTES) return { __tooLarge: true };
+  const text = await request.text();
+  if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) return { __tooLarge: true };
   try {
-    return await request.json();
+    return JSON.parse(text);
   } catch {
     return null;
   }
 }
 
+function bodyTooLarge(body) {
+  return Boolean(body && body.__tooLarge);
+}
+
 // CSRF protection for mutations:
 // - Origin is required and must exactly match this origin. A missing Origin
 //   is rejected, including for the setup endpoint.
-// - Sec-Fetch-Site, when present, must not be cross-site.
+// - Sec-Fetch-Site is required and must be exactly same-origin.
 // - A custom header is required; cross-site forms cannot set one, and
 //   cross-site fetch with one triggers a CORS preflight we never approve.
 function checkMutation(request) {
@@ -40,8 +51,9 @@ function checkMutation(request) {
   } catch {
     return false;
   }
-  const fetchSite = request.headers.get("sec-fetch-site");
-  if (fetchSite && !["same-origin", "same-site", "none"].includes(fetchSite)) return false;
+  // Sec-Fetch-Site is required and only same-origin is allowed. Missing,
+  // same-site, none, and cross-site are all rejected.
+  if (request.headers.get("sec-fetch-site") !== "same-origin") return false;
   if (request.headers.get("x-app-request") !== "1") return false;
   return true;
 }
@@ -49,14 +61,18 @@ function checkMutation(request) {
 const LOGIN_WINDOW_MINUTES = 15;
 const LOGIN_MAX_FAILURES = 5; // per email + IP
 const LOGIN_MAX_FAILURES_PER_IP = 20; // per IP, all emails
-const LOGIN_MAX_FAILURES_PER_EMAIL = 20; // per email, all IPs (multi-IP attacks)
+const LOGIN_DELAY_THRESHOLD = 20; // per email, all IPs: delay, never hard-block
 
 async function clientIpHash(request) {
   const ip = request.headers.get("cf-connecting-ip") || "unknown";
   return sha256Hex(ip);
 }
 
-async function loginBlocked(request, env, email) {
+// Hard blocks apply per email+IP and per IP only. A per-email hard block
+// across all IPs would let a third party lock the real owner out, so the
+// email-wide counter only adds a progressive delay (tarpit) instead: guessing
+// slows down, but the legitimate user can always still log in.
+async function loginGuard(request, env, email) {
   const since = new Date(Date.now() - LOGIN_WINDOW_MINUTES * 60000).toISOString();
   const ipHash = await clientIpHash(request);
   // One query covers all three counters to limit D1 reads.
@@ -68,14 +84,20 @@ async function loginBlocked(request, env, email) {
      FROM login_attempts
      WHERE success = 0 AND created_at > ? AND (email = ? OR ip_hash = ?)`,
   ).bind(email, ipHash, ipHash, email, since, email, ipHash).first();
-  return (row.by_email_ip || 0) >= LOGIN_MAX_FAILURES
-    || (row.by_ip || 0) >= LOGIN_MAX_FAILURES_PER_IP
-    || (row.by_email || 0) >= LOGIN_MAX_FAILURES_PER_EMAIL;
+  const blocked = (row.by_email_ip || 0) >= LOGIN_MAX_FAILURES
+    || (row.by_ip || 0) >= LOGIN_MAX_FAILURES_PER_IP;
+  const excess = Math.max(0, (row.by_email || 0) - LOGIN_DELAY_THRESHOLD + 1);
+  const delayMs = blocked ? 0 : Math.min(excess * 100, 1000);
+  return { blocked, delayMs };
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 // Write policy (D1 free-tier write budget):
 // - A failed login writes exactly one row. Blocked attempts write nothing,
-//   because loginBlocked() runs before any recording.
+//   because the guard runs before any recording.
 // - A successful login deletes that email's failure rows (one write) instead
 //   of inserting a success row, and resets the counters.
 // - Cleanup of old rows runs only occasionally, not on every attempt.
@@ -118,6 +140,9 @@ function validateCredentials(body) {
   if (!body || !isValidEmail(body.email)) return "メールアドレスの形式が正しくありません";
   if (typeof body.password !== "string" || body.password.length < 10) {
     return "パスワードは10文字以上にしてください";
+  }
+  if (body.password.length > MAX_PASSWORD_LENGTH) {
+    return `パスワードは${MAX_PASSWORD_LENGTH}文字以内にしてください`;
   }
   return null;
 }
@@ -163,6 +188,7 @@ export async function handleRequest(request, env) {
       return error("セットアップトークンが正しくありません", 403);
     }
     const body = await readJson(request);
+    if (bodyTooLarge(body)) return error("リクエストが大きすぎます", 413);
     const invalid = validateCredentials(body);
     if (invalid) return error(invalid);
     let claim;
@@ -188,6 +214,7 @@ export async function handleRequest(request, env) {
 
   if (method === "POST" && path === "/register") {
     const body = await readJson(request);
+    if (bodyTooLarge(body)) return error("リクエストが大きすぎます", 413);
     const invalid = validateCredentials(body);
     if (invalid) return error(invalid);
     if (!body.invite_code) return error("招待コードが必要です");
@@ -219,11 +246,17 @@ export async function handleRequest(request, env) {
 
   if (method === "POST" && path === "/login") {
     const body = await readJson(request);
+    if (bodyTooLarge(body)) return error("リクエストが大きすぎます", 413);
     if (!body || !isValidEmail(body.email) || typeof body.password !== "string") {
       return error("メールアドレスかパスワードが正しくありません", 401);
     }
+    if (typeof body.password === "string" && body.password.length > MAX_PASSWORD_LENGTH) {
+      return error("メールアドレスかパスワードが正しくありません", 401);
+    }
     const email = body.email.toLowerCase();
-    if (await loginBlocked(request, env, email)) {
+    const guard = await loginGuard(request, env, email);
+    if (guard.delayMs > 0) await sleep(guard.delayMs);
+    if (guard.blocked) {
       return json(
         { error: "ログイン試行が多すぎます。しばらく待ってから再試行してください" },
         429,
@@ -257,13 +290,18 @@ export async function handleRequest(request, env) {
   if (!user) return error("ログインが必要です", 401);
 
   if (method === "GET" && path === "/me") {
-    await env.DB.prepare("UPDATE users SET last_seen_at = ? WHERE id = ?").bind(nowIso(), user.id).run();
+    const lastSeen = user.last_seen_at ? Date.parse(user.last_seen_at) : 0;
+    if (Date.now() - lastSeen > 5 * 60000) {
+      await env.DB.prepare("UPDATE users SET last_seen_at = ? WHERE id = ?").bind(nowIso(), user.id).run();
+    }
     return json({ user: publicUser(user) });
   }
 
   if (path === "/invites" && method === "POST") {
     if (user.role !== "admin") return error("管理者のみ招待できます", 403);
-    const body = (await readJson(request)) || {};
+    const parsed = await readJson(request);
+    if (bodyTooLarge(parsed)) return error("リクエストが大きすぎます", 413);
+    const body = parsed || {};
     const days = Math.min(Math.max(Number(body.expires_days) || 7, 1), 30);
     const code = randomToken(24);
     const invite = {
@@ -292,6 +330,13 @@ export async function handleRequest(request, env) {
     await env.DB.prepare("UPDATE invites SET revoked_at = ? WHERE id = ? AND used_at IS NULL")
       .bind(nowIso(), inviteMatch[1]).run();
     return json({ ok: true });
+  }
+
+  if (method === "POST" && path === "/admin/hash-benchmark") {
+    if (user.role !== "admin") return error("管理者のみ実行できます", 403);
+    const started = Date.now();
+    await hashPassword("benchmark-password-not-a-real-secret");
+    return json({ hash_ms: Date.now() - started, iterations: PBKDF2_ITERATIONS });
   }
 
   const memberMatch = path.match(/^\/members\/([^/]+)\/(disable|enable)$/);
@@ -340,6 +385,7 @@ export async function handleRequest(request, env) {
 
   if (path === "/scripts" && method === "POST") {
     const body = await readJson(request);
+    if (bodyTooLarge(body)) return error("リクエストが大きすぎます", 413);
     if (!body || !String(body.title || "").trim()) return error("題名が必要です");
     const status = body.status === "published" ? "published" : "draft";
     const script = {

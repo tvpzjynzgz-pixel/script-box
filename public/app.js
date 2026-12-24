@@ -9,9 +9,10 @@ function showMessage(text = "") {
 }
 
 async function api(path, options = {}) {
+  const { headers, ...rest } = options;
   const response = await fetch(path, {
-    headers: { "content-type": "application/json", "x-app-request": "1", ...(options.headers || {}) },
-    ...options,
+    ...rest,
+    headers: { "content-type": "application/json", "x-app-request": "1", ...(headers || {}) },
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.error || "エラーが発生しました");

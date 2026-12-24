@@ -43,6 +43,7 @@ function request(path, { method = "GET", body, cookie, headers = {} } = {}) {
       "content-type": "application/json",
       "x-app-request": "1",
       origin: "https://example.test",
+      "sec-fetch-site": "same-origin",
       ...(cookie ? { cookie } : {}),
       ...headers,
     },
@@ -166,7 +167,7 @@ test("invite-only flow: setup, invite, register, login, script list visibility",
 });
 
 
-test("password hashing reaches the OWASP iteration count via chaining", async () => {
+test("interim chained hashing totals 600k iterations (non-standard, see architecture doc)", async () => {
   const { hashPassword, verifyPassword, PBKDF2_ITERATIONS } =
     await import("../functions/_lib/core.js");
   assert.equal(PBKDF2_ITERATIONS, 600000);
@@ -332,7 +333,7 @@ test("concurrent first-admin setup creates exactly one admin", async () => {
   assert.equal(count.n, 1);
 });
 
-test("multi-IP login attacks are limited per email and blocked attempts do not write", async () => {
+test("multi-IP attacks are delayed, not hard-blocked, and the owner can still log in", async () => {
   const env = { DB: fakeD1(), SETUP_TOKEN: "test-setup-token" };
   let res = await handleRequest(request("/api/setup", {
     method: "POST",
@@ -350,21 +351,21 @@ test("multi-IP login attacks are limited per email and blocked attempts do not w
     }), env);
     assert.equal(res.status, 401);
   }
-  const rowsBefore = env.DB._db.prepare("SELECT COUNT(*) AS n FROM login_attempts").get().n;
-  assert.equal(rowsBefore, 20);
 
-  // The per-email cap now blocks even a fresh IP with the correct password,
-  // and blocked attempts add no rows (D1 write protection).
-  for (let i = 0; i < 3; i++) {
-    res = await handleRequest(request("/api/login", {
-      method: "POST",
-      headers: { "cf-connecting-ip": "198.51.100.9" },
-      body: { email: "admin@example.com", password: "admin-password-1" },
-    }), env);
-    assert.equal(res.status, 429);
-  }
-  const rowsAfter = env.DB._db.prepare("SELECT COUNT(*) AS n FROM login_attempts").get().n;
-  assert.equal(rowsAfter, rowsBefore);
+  // A third party cannot lock the owner out: the correct password from a
+  // fresh IP still succeeds (after a short progressive delay).
+  const started = Date.now();
+  res = await handleRequest(request("/api/login", {
+    method: "POST",
+    headers: { "cf-connecting-ip": "198.51.100.9" },
+    body: { email: "admin@example.com", password: "admin-password-1" },
+  }), env);
+  assert.equal(res.status, 200);
+  assert.ok(Date.now() - started >= 90, "expected a progressive delay");
+
+  // Success cleared the failure rows.
+  const rows = env.DB._db.prepare("SELECT COUNT(*) AS n FROM login_attempts").get().n;
+  assert.equal(rows, 0);
 });
 
 test("successful login clears failure counters", async () => {
@@ -446,4 +447,106 @@ test("admin can disable and re-enable a member; disabled member loses access", a
     body: { email: "member@example.com", password: "member-password-1" },
   }), env);
   assert.equal(res.status, 200);
+});
+
+
+test("Sec-Fetch-Site is required and only same-origin is allowed", async () => {
+  const env = { DB: fakeD1(), SETUP_TOKEN: "test-setup-token" };
+  let res = await handleRequest(request("/api/setup", {
+    method: "POST",
+    headers: { "x-setup-token": "test-setup-token" },
+    body: { email: "admin@example.com", password: "admin-password-1" },
+  }), env);
+  assert.equal(res.status, 200);
+  const adminCookie = sessionCookie(res);
+
+  for (const value of [undefined, "same-site", "none", "cross-site"]) {
+    const headers = {
+      "content-type": "application/json",
+      "x-app-request": "1",
+      origin: "https://example.test",
+      cookie: adminCookie,
+    };
+    if (value !== undefined) headers["sec-fetch-site"] = value;
+    const req = new Request("https://example.test/api/scripts", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ title: "不正投稿", status: "published" }),
+    });
+    res = await handleRequest(req, env);
+    assert.equal(res.status, 403, `sec-fetch-site=${value}`);
+  }
+
+  res = await handleRequest(request("/api/scripts", {
+    method: "POST", cookie: adminCookie,
+    body: { title: "正規投稿", status: "published" },
+  }), env);
+  assert.equal(res.status, 201);
+});
+
+test("oversized bodies and overlong passwords are rejected before hashing", async () => {
+  const env = { DB: fakeD1(), SETUP_TOKEN: "test-setup-token" };
+
+  // Body larger than the limit.
+  let res = await handleRequest(request("/api/setup", {
+    method: "POST",
+    headers: { "x-setup-token": "test-setup-token" },
+    body: { email: "admin@example.com", password: "admin-password-1", pad: "x".repeat(20000) },
+  }), env);
+  assert.equal(res.status, 413);
+
+  // Password longer than the maximum.
+  res = await handleRequest(request("/api/setup", {
+    method: "POST",
+    headers: { "x-setup-token": "test-setup-token" },
+    body: { email: "admin@example.com", password: "a".repeat(129) },
+  }), env);
+  assert.equal(res.status, 400);
+
+  // Normal setup still works afterwards (claim was not burned).
+  res = await handleRequest(request("/api/setup", {
+    method: "POST",
+    headers: { "x-setup-token": "test-setup-token" },
+    body: { email: "admin@example.com", password: "admin-password-1" },
+  }), env);
+  assert.equal(res.status, 200);
+
+  // Overlong login passwords are rejected without a hash computation path.
+  res = await handleRequest(request("/api/login", {
+    method: "POST",
+    body: { email: "admin@example.com", password: "a".repeat(5000) },
+  }), env);
+  assert.equal(res.status, 401);
+});
+
+test("/me updates last_seen_at at most every five minutes", async () => {
+  const env = { DB: fakeD1(), SETUP_TOKEN: "test-setup-token" };
+  let res = await handleRequest(request("/api/setup", {
+    method: "POST",
+    headers: { "x-setup-token": "test-setup-token" },
+    body: { email: "admin@example.com", password: "admin-password-1" },
+  }), env);
+  const adminCookie = sessionCookie(res);
+  const before = env.DB._db.prepare("SELECT last_seen_at FROM users").get().last_seen_at;
+
+  res = await handleRequest(request("/api/me", { cookie: adminCookie }), env);
+  assert.equal(res.status, 200);
+  const after = env.DB._db.prepare("SELECT last_seen_at FROM users").get().last_seen_at;
+  assert.equal(after, before);
+
+  // Once the stored value is older than five minutes, /me refreshes it.
+  const old = new Date(Date.now() - 10 * 60000).toISOString();
+  env.DB._db.prepare("UPDATE users SET last_seen_at = ?").run(old);
+  res = await handleRequest(request("/api/me", { cookie: adminCookie }), env);
+  assert.equal(res.status, 200);
+  const refreshed = env.DB._db.prepare("SELECT last_seen_at FROM users").get().last_seen_at;
+  assert.ok(refreshed > old);
+});
+
+test("frontend api() merges default and per-call headers", async () => {
+  const source = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
+  // Per-call headers (e.g. x-setup-token) must not replace the defaults
+  // (x-app-request), which previously made initial setup fail with 403.
+  assert.match(source, /const \{ headers, \.\.\.rest \} = options;/);
+  assert.match(source, /headers: \{ "content-type": "application\/json", "x-app-request": "1", \.\.\.\(headers \|\| \{\}\) \}/);
 });

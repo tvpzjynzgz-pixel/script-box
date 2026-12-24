@@ -2,11 +2,14 @@
 
 export const SESSION_COOKIE = "session";
 export const SESSION_DAYS = 30;
-// OWASP recommends 600,000 iterations for PBKDF2-HMAC-SHA256, but Cloudflare
-// Workers (workerd) caps a single WebCrypto PBKDF2 call at 100,000. We chain
-// six standard PBKDF2 stages (each stage's output feeds the next) so the total
-// work factor reaches 600,000 without relying on the login rate limit.
-// See docs/architecture.md for the alternatives that were evaluated.
+// INTERIM, NON-STANDARD construction. OWASP recommends a single
+// PBKDF2-HMAC-SHA256 with 600,000 iterations, but Cloudflare Workers (workerd)
+// caps one WebCrypto PBKDF2 call at 100,000. Chaining six stages reaches the
+// same total iteration count, but it is NOT the standard single PBKDF2 and
+// must not be treated as equivalent. Before production data is stored, either
+// adopt a standard, vetted password KDF (or a passwordless scheme such as
+// Cloudflare Access) or obtain a cryptographic design review of this chain.
+// See docs/architecture.md.
 export const PBKDF2_ITERATIONS = 600000;
 export const PBKDF2_STAGE_MAX = 100000;
 export const SALT_BYTES = 16;
