@@ -6,3 +6,8 @@ dist/
 .wrangler/
 *.log
 .DS_Store
+
+# Backup artifacts (never commit dumps or encrypted backups)
+backups/
+*.sql.dump
+*.enc

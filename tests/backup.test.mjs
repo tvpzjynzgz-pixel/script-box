@@ -1,0 +1,112 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+
+import { createBackup, decryptBuffer, restoreBackup } from "../scripts/backup-lib.mjs";
+
+const PASSPHRASE = "test-only-passphrase-0123456789";
+
+function makeDummyDb(path) {
+  const db = new DatabaseSync(path);
+  for (const file of ["0001_init.sql", "0002_login_attempts.sql", "0003_app_state.sql"]) {
+    db.exec(readFileSync(new URL(`../migrations/${file}`, import.meta.url), "utf8"));
+  }
+  db.prepare(
+    "INSERT INTO users (id, email, password_hash, display_name, role, created_at, updated_at) VALUES (?, ?, ?, ?, 'admin', ?, ?)",
+  ).run("u1", "dummy@example.test", "dummy-hash", "ダミー管理者", "2026-12-25T00:00:00Z", "2026-12-25T00:00:00Z");
+  db.prepare(
+    "INSERT INTO scripts (id, author_id, title, genre, cast_count, status, created_at, updated_at) VALUES (?, 'u1', ?, 'コメディ', 2, 'published', ?, ?)",
+  ).run("s1", "ダミー台本 '引用符' 含む", "2026-12-25T00:00:00Z", "2026-12-25T00:00:00Z");
+  db.prepare(
+    "INSERT INTO characters (id, owner_id, name, created_at, updated_at) VALUES ('c1', 'u1', '主人公', ?, ?)",
+  ).run("2026-12-25T00:00:00Z", "2026-12-25T00:00:00Z");
+  db.close();
+}
+
+function snapshot(path) {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const tables = db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+      .all()
+      .map((r) => r.name);
+    const data = {};
+    for (const table of tables) {
+      data[table] = db.prepare(`SELECT * FROM ${JSON.stringify(table)} ORDER BY rowid`).all();
+    }
+    return data;
+  } finally {
+    db.close();
+  }
+}
+
+test("backup -> encrypt -> decrypt -> restore reproduces the database and images", () => {
+  const dir = mkdtempSync(join(tmpdir(), "script-box-backup-"));
+  try {
+    const dbPath = join(dir, "source.db");
+    makeDummyDb(dbPath);
+    const imagesDir = join(dir, "images");
+    mkdirSync(join(imagesDir, "nested"), { recursive: true });
+    writeFileSync(join(imagesDir, "nested", "dummy.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]));
+
+    const encrypted = createBackup({ sqlitePath: dbPath, imagesDir, passphrase: PASSPHRASE });
+    // Plaintext (including dummy personal data) must not appear in the file.
+    assert.equal(encrypted.includes(Buffer.from("dummy@example.test")), false);
+    assert.equal(encrypted.includes(Buffer.from("ダミー台本")), false);
+
+    const restoredDb = join(dir, "restored.db");
+    const restoredImages = join(dir, "restored-images");
+    const result = restoreBackup({
+      data: encrypted,
+      passphrase: PASSPHRASE,
+      sqlitePath: restoredDb,
+      imagesDir: restoredImages,
+    });
+    assert.equal(result.restoredImages, 1);
+    assert.deepEqual(snapshot(restoredDb), snapshot(dbPath));
+    assert.deepEqual(
+      readFileSync(join(restoredImages, "nested", "dummy.png")),
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("wrong passphrase and tampered ciphertext are rejected", () => {
+  const encrypted = createBackup({
+    sqlText: "CREATE TABLE t (id INTEGER);\nINSERT INTO t VALUES (1);\n",
+    passphrase: PASSPHRASE,
+  });
+  assert.throws(
+    () => decryptBuffer(encrypted, "wrong-passphrase-0123456789"),
+    /decryption failed/,
+  );
+  const tampered = Buffer.from(encrypted);
+  tampered[tampered.length - 20] ^= 0xff;
+  assert.throws(() => decryptBuffer(tampered, PASSPHRASE), /decryption failed/);
+  assert.throws(() => decryptBuffer(Buffer.from("not a backup"), PASSPHRASE), /bad magic/);
+  assert.throws(
+    () => createBackup({ sqlText: "SELECT 1;", passphrase: "short" }),
+    /at least 16 characters/,
+  );
+});
+
+test("restore refuses to overwrite existing files", () => {
+  const dir = mkdtempSync(join(tmpdir(), "script-box-backup-"));
+  try {
+    const encrypted = createBackup({ sqlText: "CREATE TABLE t (id INTEGER);\n", passphrase: PASSPHRASE });
+    const existing = join(dir, "existing.db");
+    writeFileSync(existing, "keep me");
+    assert.throws(
+      () => restoreBackup({ data: encrypted, passphrase: PASSPHRASE, sqlitePath: existing }),
+      /refusing to overwrite/,
+    );
+    assert.equal(readFileSync(existing, "utf8"), "keep me");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

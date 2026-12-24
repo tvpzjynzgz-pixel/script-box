@@ -3,7 +3,10 @@
   "private": true,
   "scripts": {
     "dev": "npx wrangler pages dev public --d1 DB=script-box",
-    "test": "node --test tests/api.test.mjs"
+    "test": "node --test tests/api.test.mjs tests/backup.test.mjs",
+    "test:backup": "node --test tests/backup.test.mjs",
+    "backup": "node scripts/backup.mjs",
+    "restore": "node scripts/restore.mjs"
   },
   "type": "module"
 }
