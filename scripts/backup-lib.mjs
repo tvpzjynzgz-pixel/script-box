@@ -5,18 +5,24 @@
 //   - Cipher: AES-256-GCM (authenticated encryption) with a random 12-byte IV
 // The container format is a small JSON header followed by ciphertext:
 //   "SBKB1\n" + <header JSON> + "\n" + <ciphertext || 16-byte GCM tag>
-// The header records the KDF parameters and the SHA-256 of the plaintext so
-// restore can verify integrity in addition to the GCM authentication tag.
+// Version 2 authenticates the exact header bytes as AES-GCM additional
+// authenticated data (AAD), so KDF parameters, salt, IV, and the recorded
+// plaintext hash cannot be altered without failing decryption. Version 1
+// files (no AAD) remain readable but every header field is strictly
+// validated before use. The header also records the SHA-256 of the
+// plaintext so restore can verify integrity in addition to the GCM tag.
 // No passphrase or key material is ever written to the backup file.
 
 import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 const MAGIC = "SBKB1\n";
 const SCRYPT_PARAMS = { N: 65536, r: 8, p: 1, maxmem: 128 * 1024 * 1024 };
 const MIN_PASSPHRASE_LENGTH = 16;
+const HEADER_KEYS = ["format","version","cipher","kdf","kdf_params","salt","iv","plaintext_sha256","created_at"];
+const MAX_HEADER_BYTES = 4096;
 
 function requirePassphrase(passphrase) {
   if (!passphrase || passphrase.length < MIN_PASSPHRASE_LENGTH) {
@@ -24,6 +30,54 @@ function requirePassphrase(passphrase) {
       `BACKUP_PASSPHRASE must be set and at least ${MIN_PASSPHRASE_LENGTH} characters long`,
     );
   }
+}
+
+function canonicalBase64(value, expectedBytes, field) {
+  if (typeof value !== "string" || value.length === 0) throw new Error(`invalid backup header: ${field}`);
+  const buf = Buffer.from(value, "base64");
+  if (buf.length !== expectedBytes || buf.toString("base64") !== value) {
+    throw new Error(`invalid backup header: ${field} must be canonical base64 of ${expectedBytes} bytes`);
+  }
+  return buf;
+}
+
+function validateHeader(header) {
+  if (!header || typeof header !== "object" || Array.isArray(header)) throw new Error("invalid backup header");
+  const keys = Object.keys(header).sort();
+  if (JSON.stringify(keys) !== JSON.stringify([...HEADER_KEYS].sort())) {
+    throw new Error("invalid backup header: unexpected or missing fields");
+  }
+  if (header.format !== "script-box-backup" || ![1, 2].includes(header.version)) {
+    throw new Error(`unsupported backup format: ${header.format} v${header.version}`);
+  }
+  if (header.cipher !== "aes-256-gcm" || header.kdf !== "scrypt") {
+    throw new Error(`unsupported cipher/kdf: ${header.cipher}/${header.kdf}`);
+  }
+  const kp = header.kdf_params;
+  if (!kp || typeof kp !== "object" || Array.isArray(kp) ||
+      JSON.stringify(Object.keys(kp).sort()) !== JSON.stringify(["N","p","r"])) {
+    throw new Error("invalid backup header: kdf_params");
+  }
+  const { N, r, p: par } = kp;
+  if (!Number.isSafeInteger(N) || N < 16384 || N > 262144 || (N & (N - 1)) !== 0) {
+    throw new Error("invalid backup header: scrypt N out of range");
+  }
+  if (r !== 8) throw new Error("invalid backup header: scrypt r must be 8");
+  if (!Number.isSafeInteger(par) || par < 1 || par > 4) {
+    throw new Error("invalid backup header: scrypt p out of range");
+  }
+  if (128 * N * r * par > 256 * 1024 * 1024) {
+    throw new Error("invalid backup header: scrypt memory requirement too large");
+  }
+  const salt = canonicalBase64(header.salt, 16, "salt");
+  const iv = canonicalBase64(header.iv, 12, "iv");
+  if (typeof header.plaintext_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(header.plaintext_sha256)) {
+    throw new Error("invalid backup header: plaintext_sha256");
+  }
+  if (typeof header.created_at !== "string" || Number.isNaN(Date.parse(header.created_at))) {
+    throw new Error("invalid backup header: created_at");
+  }
+  return { salt, iv };
 }
 
 function deriveKey(passphrase, salt, params) {
@@ -40,12 +94,9 @@ export function encryptBuffer(plaintext, passphrase) {
   const salt = randomBytes(16);
   const iv = randomBytes(12);
   const key = deriveKey(passphrase, salt, SCRYPT_PARAMS);
-  const cipher = createCipheriv("aes-256-gcm", key, iv);
-  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-  const tag = cipher.getAuthTag();
   const header = {
     format: "script-box-backup",
-    version: 1,
+    version: 2,
     cipher: "aes-256-gcm",
     kdf: "scrypt",
     kdf_params: { N: SCRYPT_PARAMS.N, r: SCRYPT_PARAMS.r, p: SCRYPT_PARAMS.p },
@@ -54,38 +105,40 @@ export function encryptBuffer(plaintext, passphrase) {
     plaintext_sha256: createHash("sha256").update(plaintext).digest("hex"),
     created_at: new Date().toISOString(),
   };
-  return Buffer.concat([
-    Buffer.from(MAGIC + JSON.stringify(header) + "\n", "utf8"),
-    ciphertext,
-    tag,
-  ]);
+  const headerBytes = Buffer.from(MAGIC + JSON.stringify(header) + "\n", "utf8");
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  cipher.setAAD(headerBytes);
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([headerBytes, ciphertext, tag]);
 }
 
 export function decryptBuffer(data, passphrase) {
   requirePassphrase(passphrase);
-  const text = data.toString("utf8", 0, Math.min(data.length, 8192));
+  if (!Buffer.isBuffer(data)) throw new Error("corrupt backup file (too short)");
+  const head = data.subarray(0, Math.min(data.length, MAX_HEADER_BYTES + MAGIC.length + 1));
+  const text = head.toString("utf8");
   if (!text.startsWith(MAGIC)) {
     throw new Error("not a script-box backup file (bad magic)");
   }
+  if (data.length < MAGIC.length + 2 + 16) throw new Error("corrupt backup file (too short)");
   const headerEnd = text.indexOf("\n", MAGIC.length);
-  if (headerEnd === -1) throw new Error("corrupt backup file (missing header)");
-  const header = JSON.parse(text.slice(MAGIC.length, headerEnd));
-  if (header.format !== "script-box-backup" || header.version !== 1) {
-    throw new Error(`unsupported backup format: ${header.format} v${header.version}`);
+  if (headerEnd === -1) throw new Error("corrupt backup file (missing or oversized header)");
+  const headerBytes = data.subarray(0, Buffer.byteLength(text.slice(0, headerEnd + 1), "utf8"));
+  let header;
+  try {
+    header = JSON.parse(text.slice(MAGIC.length, headerEnd));
+  } catch {
+    throw new Error("corrupt backup file (header is not valid JSON)");
   }
-  if (header.cipher !== "aes-256-gcm" || header.kdf !== "scrypt") {
-    throw new Error(`unsupported cipher/kdf: ${header.cipher}/${header.kdf}`);
-  }
-  const body = data.subarray(Buffer.byteLength(text.slice(0, headerEnd + 1), "utf8"));
+  const { salt, iv } = validateHeader(header);
+  const body = data.subarray(headerBytes.length);
   if (body.length < 16) throw new Error("corrupt backup file (too short)");
   const ciphertext = body.subarray(0, body.length - 16);
   const tag = body.subarray(body.length - 16);
-  const key = deriveKey(
-    passphrase,
-    Buffer.from(header.salt, "base64"),
-    header.kdf_params,
-  );
-  const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(header.iv, "base64"));
+  const key = deriveKey(passphrase, salt, header.kdf_params);
+  const decipher = createDecipheriv("aes-256-gcm", key, iv);
+  if (header.version === 2) decipher.setAAD(headerBytes);
   decipher.setAuthTag(tag);
   let plaintext;
   try {
@@ -152,6 +205,7 @@ function collectImages(imagesDir) {
   const walk = (dir) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const path = join(dir, entry.name);
+      if (entry.isSymbolicLink()) throw new Error(`refusing to back up symbolic link: ${path}`);
       if (entry.isDirectory()) walk(path);
       else if (entry.isFile()) {
         images.push({
@@ -183,49 +237,158 @@ export function createBackup({ sqlitePath, sqlText, imagesDir, passphrase }) {
   return encryptBuffer(Buffer.from(JSON.stringify(bundle), "utf8"), passphrase);
 }
 
+// Write a new backup file exclusively: fail if it already exists, and
+// remove the partial file if writing fails midway.
+export function writeBackupFile(path, data) {
+  mkdirSync(dirname(resolve(path)), { recursive: true });
+  let fd;
+  try {
+    fd = openSync(path, "wx", 0o600);
+  } catch (err) {
+    if (err.code === "EEXIST") throw new Error(`refusing to overwrite existing file: ${path}`);
+    throw err;
+  }
+  try {
+    let offset = 0;
+    while (offset < data.length) offset += writeSync(fd, data, offset);
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+  } catch (err) {
+    if (fd !== undefined) { try { closeSync(fd); } catch {} }
+    try { unlinkSync(path); } catch {}
+    throw err;
+  }
+}
+
+function validateImageKey(key) {
+  if (typeof key !== "string" || key.length === 0 || key.includes("\\") || key.includes("\0") ||
+      key.startsWith("/") || key.split("/").some((seg) => seg === "" || seg === "." || seg === "..")) {
+    throw new Error(`unsafe image key in backup: ${key}`);
+  }
+}
+
+// Refuse if any existing component of dest (below root) is a symlink, so a
+// planted link cannot redirect restored images outside imagesDir.
+function assertNoSymlinkComponents(root, dest) {
+  const rel = relative(root, dest);
+  let current = root;
+  const check = (path) => {
+    try {
+      if (lstatSync(path).isSymbolicLink()) throw new Error(`refusing to restore through symbolic link: ${path}`);
+    } catch (err) {
+      if (err.code !== "ENOENT") throw err;
+    }
+  };
+  check(root);
+  for (const seg of rel.split(sep)) {
+    current = join(current, seg);
+    check(current);
+  }
+}
+
+// Move a staged file into place without overwriting: link() fails with
+// EEXIST if the destination appeared in the meantime.
+function commitStagedFile(staged, dest) {
+  mkdirSync(dirname(dest), { recursive: true });
+  try {
+    linkSync(staged, dest);
+  } catch (err) {
+    if (err.code === "EEXIST") throw new Error(`refusing to overwrite existing file: ${dest}`);
+    throw err;
+  }
+  unlinkSync(staged);
+}
+
 // Decrypt a backup bundle and restore it.
-// Refuses to overwrite an existing database file or image file.
+// Everything is first built and verified in a staging directory next to the
+// targets; only then are files committed (exclusively, never overwriting).
+// If anything fails before or during commit, staged/partial output is
+// removed and pre-existing data is left untouched.
 export function restoreBackup({ data, passphrase, sqlitePath, sqlOutPath, imagesDir }) {
   const { plaintext, header } = decryptBuffer(data, passphrase);
-  const bundle = JSON.parse(plaintext.toString("utf8"));
-  if (bundle.version !== 1 || typeof bundle.database_sql !== "string") {
+  let bundle;
+  try {
+    bundle = JSON.parse(plaintext.toString("utf8"));
+  } catch {
     throw new Error("unsupported backup bundle contents");
   }
-  if (sqlitePath) {
-    if (existsSync(sqlitePath)) {
-      throw new Error(`refusing to overwrite existing file: ${sqlitePath}`);
-    }
-    mkdirSync(dirname(resolve(sqlitePath)), { recursive: true });
-    const db = new DatabaseSync(sqlitePath);
-    try {
-      db.exec(bundle.database_sql);
-    } finally {
-      db.close();
+  if (!bundle || bundle.version !== 1 || typeof bundle.database_sql !== "string" ||
+      !Array.isArray(bundle.images)) {
+    throw new Error("unsupported backup bundle contents");
+  }
+  const seenKeys = new Set();
+  for (const image of bundle.images) {
+    validateImageKey(image?.key);
+    if (seenKeys.has(image.key)) throw new Error(`duplicate image key in backup: ${image.key}`);
+    seenKeys.add(image.key);
+    if (typeof image.content_base64 !== "string" ||
+        Buffer.from(image.content_base64, "base64").toString("base64") !== image.content_base64) {
+      throw new Error(`invalid image data in backup: ${image.key}`);
     }
   }
-  if (sqlOutPath) {
-    if (existsSync(sqlOutPath)) {
-      throw new Error(`refusing to overwrite existing file: ${sqlOutPath}`);
-    }
-    mkdirSync(dirname(resolve(sqlOutPath)), { recursive: true });
-    writeFileSync(sqlOutPath, bundle.database_sql);
+
+  const targets = [];
+  if (sqlitePath) targets.push(resolve(sqlitePath));
+  if (sqlOutPath) targets.push(resolve(sqlOutPath));
+  for (const target of targets) {
+    if (existsSync(target)) throw new Error(`refusing to overwrite existing file: ${target}`);
   }
-  let restoredImages = 0;
-  if (imagesDir && Array.isArray(bundle.images)) {
+  const imagesRoot = imagesDir ? resolve(imagesDir) : null;
+  if (imagesRoot) {
     for (const image of bundle.images) {
-      const dest = resolve(imagesDir, image.key);
-      if (!dest.startsWith(resolve(imagesDir) + sep)) {
-        throw new Error(`unsafe image key in backup: ${image.key}`);
-      }
-      if (existsSync(dest)) {
-        throw new Error(`refusing to overwrite existing file: ${dest}`);
-      }
-      mkdirSync(dirname(dest), { recursive: true });
-      writeFileSync(dest, Buffer.from(image.content_base64, "base64"));
-      restoredImages += 1;
+      const dest = resolve(imagesRoot, image.key);
+      if (!dest.startsWith(imagesRoot + sep)) throw new Error(`unsafe image key in backup: ${image.key}`);
+      assertNoSymlinkComponents(imagesRoot, dest);
+      if (existsSync(dest)) throw new Error(`refusing to overwrite existing file: ${dest}`);
     }
   }
-  return { header, createdAt: bundle.created_at, restoredImages };
+
+  // Stage in a temp directory beside the first target (same filesystem).
+  const stageBase = dirname(targets[0] ?? imagesRoot ?? process.cwd());
+  mkdirSync(stageBase, { recursive: true });
+  const stageDir = mkdtempSync(join(stageBase, ".script-box-restore-"));
+  const committed = [];
+  try {
+    const staged = [];
+    if (sqlitePath) {
+      const stagedDb = join(stageDir, "restored.db");
+      const db = new DatabaseSync(stagedDb);
+      try {
+        db.exec(bundle.database_sql);
+        const check = db.prepare("PRAGMA integrity_check").get();
+        if (Object.values(check)[0] !== "ok") throw new Error("restored database failed integrity_check");
+      } finally {
+        db.close();
+      }
+      staged.push([stagedDb, resolve(sqlitePath)]);
+    }
+    if (sqlOutPath) {
+      const stagedSql = join(stageDir, "restored.sql");
+      writeFileSync(stagedSql, bundle.database_sql, { flag: "wx" });
+      staged.push([stagedSql, resolve(sqlOutPath)]);
+    }
+    if (imagesRoot) {
+      for (const image of bundle.images) {
+        const stagedImage = join(stageDir, "images", image.key);
+        mkdirSync(dirname(stagedImage), { recursive: true });
+        writeFileSync(stagedImage, Buffer.from(image.content_base64, "base64"), { flag: "wx" });
+        staged.push([stagedImage, resolve(imagesRoot, image.key)]);
+      }
+    }
+    // Re-check symlinks right before commit (TOCTOU narrowing), then commit.
+    for (const [, dest] of staged) {
+      if (imagesRoot && dest.startsWith(imagesRoot + sep)) assertNoSymlinkComponents(imagesRoot, dest);
+      commitStagedFile(staged.find(([, d]) => d === dest)[0], dest);
+      committed.push(dest);
+    }
+  } catch (err) {
+    for (const dest of committed) { try { unlinkSync(dest); } catch {} }
+    throw err;
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
+  }
+  return { header, createdAt: bundle.created_at, restoredImages: imagesRoot ? bundle.images.length : 0 };
 }
 
 export function parseArgs(argv) {

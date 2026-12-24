@@ -10,8 +10,8 @@
 // then pass that file via --sql. The plaintext dump must be deleted after
 // the encrypted backup is created; never upload the plaintext anywhere.
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { createBackup, parseArgs } from "./backup-lib.mjs";
+import { readFileSync } from "node:fs";
+import { createBackup, parseArgs, writeBackupFile } from "./backup-lib.mjs";
 
 const args = parseArgs(process.argv.slice(2));
 if (!args.out || (!args.sqlite && !args.sql)) {
@@ -20,16 +20,11 @@ if (!args.out || (!args.sqlite && !args.sql)) {
   );
   process.exit(2);
 }
-if (existsSync(args.out)) {
-  console.error(`refusing to overwrite existing file: ${args.out}`);
-  process.exit(1);
-}
-
 const data = createBackup({
   sqlitePath: args.sqlite,
   sqlText: args.sql ? readFileSync(args.sql, "utf8") : undefined,
   imagesDir: args["images-dir"],
   passphrase: process.env.BACKUP_PASSPHRASE,
 });
-writeFileSync(args.out, data);
+writeBackupFile(args.out, data);
 console.log(`backup written: ${args.out} (${data.length} bytes)`);

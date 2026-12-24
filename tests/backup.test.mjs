@@ -110,3 +110,84 @@ test("restore refuses to overwrite existing files", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+import { encryptBuffer, writeBackupFile } from "../scripts/backup-lib.mjs";
+import { existsSync, symlinkSync } from "node:fs";
+
+function mutateHeader(encrypted, mutate) {
+  const text = encrypted.toString("utf8", 0, 4096);
+  const headerEnd = text.indexOf("\n", 6);
+  const header = JSON.parse(text.slice(6, headerEnd));
+  mutate(header);
+  return Buffer.concat([
+    Buffer.from("SBKB1\n" + JSON.stringify(header) + "\n", "utf8"),
+    encrypted.subarray(Buffer.byteLength(text.slice(0, headerEnd + 1), "utf8")),
+  ]);
+}
+
+test("header tampering and invalid KDF/salt/IV parameters are rejected", () => {
+  const encrypted = encryptBuffer(Buffer.from("hello"), PASSPHRASE);
+  // AAD: changing a still-valid parameter breaks header authentication.
+  assert.throws(() => decryptBuffer(mutateHeader(encrypted, (h) => { h.kdf_params.N = 32768; }), PASSPHRASE), /decryption failed/);
+  assert.throws(() => decryptBuffer(mutateHeader(encrypted, (h) => { h.created_at = "2026-01-01T00:00:00.000Z"; }), PASSPHRASE), /decryption failed/);
+  // Strict validation: out-of-range / malformed values rejected before KDF.
+  for (const mutate of [
+    (h) => { h.kdf_params.N = 1000; },
+    (h) => { h.kdf_params.N = 2 ** 30; },
+    (h) => { h.kdf_params.r = 1; },
+    (h) => { h.kdf_params.p = 99; },
+    (h) => { h.salt = Buffer.alloc(8).toString("base64"); },
+    (h) => { h.iv = Buffer.alloc(16).toString("base64"); },
+    (h) => { h.salt = "!!!not-base64!!!"; },
+    (h) => { h.plaintext_sha256 = "xyz"; },
+    (h) => { h.extra = 1; },
+    (h) => { delete h.iv; },
+  ]) {
+    assert.throws(() => decryptBuffer(mutateHeader(encrypted, mutate), PASSPHRASE), /invalid backup header|unsupported/);
+  }
+});
+
+test("restore refuses symlink escape and leaves no partial output on failure", () => {
+  const dir = mkdtempSync(join(tmpdir(), "script-box-backup-"));
+  try {
+    const outside = join(dir, "outside");
+    mkdirSync(outside);
+    const imagesDir = join(dir, "images");
+    mkdirSync(imagesDir);
+    symlinkSync(outside, join(imagesDir, "link"));
+    const srcImages = join(dir, "src-images");
+    mkdirSync(join(srcImages, "link"), { recursive: true });
+    writeFileSync(join(srcImages, "link", "evil.png"), "evil");
+    const encrypted = createBackup({ sqlText: "CREATE TABLE t (id INTEGER);\n", imagesDir: srcImages, passphrase: PASSPHRASE });
+    const dbPath = join(dir, "restored.db");
+    assert.throws(
+      () => restoreBackup({ data: encrypted, passphrase: PASSPHRASE, sqlitePath: dbPath, imagesDir }),
+      /symbolic link/,
+    );
+    assert.equal(existsSync(join(outside, "evil.png")), false);
+    assert.equal(existsSync(dbPath), false);
+
+    // Bad SQL: staging fails, no database file is left behind.
+    const bad = createBackup({ sqlText: "THIS IS NOT SQL;", passphrase: PASSPHRASE });
+    assert.throws(() => restoreBackup({ data: bad, passphrase: PASSPHRASE, sqlitePath: dbPath }));
+    assert.equal(existsSync(dbPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("backup file creation is exclusive and cleans up partial files", () => {
+  const dir = mkdtempSync(join(tmpdir(), "script-box-backup-"));
+  try {
+    const out = join(dir, "backup.enc");
+    writeBackupFile(out, Buffer.from("data"));
+    assert.throws(() => writeBackupFile(out, Buffer.from("other")), /refusing to overwrite/);
+    assert.equal(readFileSync(out, "utf8"), "data");
+    // A directory at the target path is refused and left untouched.
+    const blocked = join(dir, "blocked.enc");
+    mkdirSync(blocked);
+    assert.throws(() => writeBackupFile(blocked, Buffer.from("data")), /refusing to overwrite/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
