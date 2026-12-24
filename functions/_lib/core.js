@@ -14,6 +14,12 @@ export const PBKDF2_ITERATIONS = 600000;
 export const PBKDF2_STAGE_MAX = 100000;
 export const SALT_BYTES = 16;
 export const HASH_BYTES = 32;
+// Fixed dummy hash with the same algorithm/iteration parameters as a real
+// current hash (all-zero salt and hash). Login verifies against this when
+// the account does not exist, so response time does not reveal whether an
+// email is registered. No password can realistically match it.
+export const DUMMY_PASSWORD_HASH =
+  `pbkdf2-sha256-chain$${PBKDF2_ITERATIONS}$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA`;
 
 const encoder = new TextEncoder();
 

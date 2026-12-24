@@ -13,6 +13,7 @@ import {
   sha256Hex,
   storedIterations,
   verifyPassword,
+  DUMMY_PASSWORD_HASH,
   PBKDF2_ITERATIONS,
   SESSION_COOKIE,
   SESSION_DAYS,
@@ -93,48 +94,73 @@ async function clientIpHash(request) {
 // across all IPs would let a third party lock the real owner out, so the
 // email-wide counter only adds a progressive delay (tarpit) instead: guessing
 // slows down, but the legitimate user can always still log in.
-async function loginGuard(request, env, email) {
+//
+// The attempt is reserved atomically BEFORE password verification: a single
+// INSERT ... SELECT ... WHERE statement records the attempt only if both
+// hard-block counters are still below their limits. SQLite/D1 executes the
+// statement atomically, so parallel requests cannot all pass a separate
+// counter check and then race past the limit — in-flight attempts already
+// count. The reservation row doubles as the failure record if verification
+// fails, so a failed login still writes exactly one row and a blocked
+// attempt writes nothing. On success, clearLoginFailures deletes the
+// attempt's own reservation row by its unique reservation ID, plus failure
+// rows strictly older than the reservation. Rows sharing the reservation's
+// exact millisecond are kept: at that granularity a concurrent attacker's
+// reservation cannot be told apart from a just-past failure, and deleting
+// by timestamp alone (created_at <= reservation time) would erase parallel
+// reservations made in the same millisecond. Kept rows simply age out of
+// the 15-minute window, and a later successful login clears them once they
+// are strictly older than its reservation.
+async function reserveLoginAttempt(request, env, email) {
   const since = new Date(Date.now() - LOGIN_WINDOW_MINUTES * 60000).toISOString();
   const ipHash = await clientIpHash(request);
-  // One query covers all three counters to limit D1 reads.
+  const id = crypto.randomUUID();
+  const createdAt = nowIso();
+  const result = await env.DB.prepare(
+    `INSERT INTO login_attempts (id, email, ip_hash, success, created_at)
+     SELECT ?, ?, ?, 0, ?
+     WHERE (SELECT COUNT(*) FROM login_attempts
+             WHERE success = 0 AND created_at > ? AND email = ? AND ip_hash = ?)
+             < ${LOGIN_MAX_FAILURES}
+       AND (SELECT COUNT(*) FROM login_attempts
+             WHERE success = 0 AND created_at > ? AND ip_hash = ?)
+             < ${LOGIN_MAX_FAILURES_PER_IP}`,
+  ).bind(id, email, ipHash, createdAt,
+    since, email, ipHash, since, ipHash).run();
+  if (!result.meta || result.meta.changes !== 1) return null;
+  // Delay is computed after reserving, counting this attempt, so a parallel
+  // distributed burst sees a growing email-wide count instead of every
+  // request observing the same pre-burst counter.
   const row = await env.DB.prepare(
-    `SELECT
-       SUM(CASE WHEN email = ? AND ip_hash = ? THEN 1 ELSE 0 END) AS by_email_ip,
-       SUM(CASE WHEN ip_hash = ? THEN 1 ELSE 0 END) AS by_ip,
-       SUM(CASE WHEN email = ? THEN 1 ELSE 0 END) AS by_email
-     FROM login_attempts
-     WHERE success = 0 AND created_at > ? AND (email = ? OR ip_hash = ?)`,
-  ).bind(email, ipHash, ipHash, email, since, email, ipHash).first();
-  const blocked = (row.by_email_ip || 0) >= LOGIN_MAX_FAILURES
-    || (row.by_ip || 0) >= LOGIN_MAX_FAILURES_PER_IP;
+    `SELECT COUNT(*) AS by_email FROM login_attempts
+     WHERE success = 0 AND created_at > ? AND email = ?`,
+  ).bind(since, email).first();
   const excess = Math.max(0, (row.by_email || 0) - LOGIN_DELAY_THRESHOLD + 1);
-  const delayMs = blocked ? 0 : Math.min(excess * 100, 1000);
-  return { blocked, delayMs };
+  return { id, createdAt, delayMs: Math.min(excess * 100, 1000) };
 }
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// Write policy (D1 free-tier write budget):
-// - A failed login writes exactly one row. Blocked attempts write nothing,
-//   because the guard runs before any recording.
-// - A successful login deletes that email's failure rows (one write) instead
-//   of inserting a success row, and resets the counters.
-// - Cleanup of old rows runs only occasionally, not on every attempt.
-async function recordLoginFailure(request, env, email) {
-  await env.DB.prepare(
-    "INSERT INTO login_attempts (id, email, ip_hash, success, created_at) VALUES (?, ?, ?, 0, ?)",
-  ).bind(crypto.randomUUID(), email, await clientIpHash(request), nowIso()).run();
+// Cleanup of old rows runs only occasionally, not on every attempt.
+async function maybeCleanupLoginAttempts(env) {
   if (Math.random() < 0.02) {
     const cutoff = new Date(Date.now() - 86400000).toISOString();
     await env.DB.prepare("DELETE FROM login_attempts WHERE created_at < ?").bind(cutoff).run();
   }
 }
 
-async function clearLoginFailures(env, email) {
-  await env.DB.prepare("DELETE FROM login_attempts WHERE email = ? AND success = 0")
-    .bind(email).run();
+// Deletes exactly: (a) this attempt's own reservation row, identified by
+// its unique ID, and (b) failure rows strictly older than the reservation.
+// Other rows from the same millisecond are deliberately kept (see the
+// reservation comment above), so a successful login can never erase a
+// parallel reservation that happens to share its timestamp.
+async function clearLoginFailures(env, email, reservation) {
+  await env.DB.prepare(
+    `DELETE FROM login_attempts
+     WHERE email = ? AND success = 0 AND (id = ? OR created_at < ?)`,
+  ).bind(email, reservation.id, reservation.createdAt).run();
 }
 
 async function currentUser(request, env) {
@@ -275,22 +301,41 @@ export async function handleRequest(request, env) {
       return error("メールアドレスかパスワードが正しくありません", 401);
     }
     const email = body.email.toLowerCase();
-    const guard = await loginGuard(request, env, email);
-    if (guard.delayMs > 0) await sleep(guard.delayMs);
-    if (guard.blocked) {
+    // Reserve the attempt atomically before verifying. Blocked attempts get
+    // 429 without a verification; the counters are keyed by the submitted
+    // email whether or not the account exists, so this does not reveal
+    // registration either.
+    const reservation = await reserveLoginAttempt(request, env, email);
+    if (!reservation) {
       return json(
         { error: "ログイン試行が多すぎます。しばらく待ってから再試行してください" },
         429,
         { "retry-after": String(LOGIN_WINDOW_MINUTES * 60) },
       );
     }
+    if (reservation.delayMs > 0) await sleep(reservation.delayMs);
     const user = await env.DB.prepare("SELECT * FROM users WHERE email = ?")
       .bind(email).first();
-    if (!user || user.status !== "active" || !(await verifyPassword(body.password, user.password_hash))) {
-      await recordLoginFailure(request, env, email);
+    // Always run a full password verification: against the real hash when
+    // the account exists (including disabled accounts), otherwise against a
+    // dummy hash with identical parameters, so response time does not reveal
+    // whether the email is registered.
+    const usableHash = user && storedIterations(user.password_hash) > 0
+      ? user.password_hash
+      : DUMMY_PASSWORD_HASH;
+    const passwordOk = await verifyPassword(body.password, usableHash);
+    if (!passwordOk && usableHash !== DUMMY_PASSWORD_HASH
+      && storedIterations(usableHash) < PBKDF2_ITERATIONS) {
+      // Legacy hashes verify faster; top up with a dummy verification so a
+      // failed attempt takes about as long as for a current hash.
+      await verifyPassword(body.password, DUMMY_PASSWORD_HASH);
+    }
+    if (!user || user.status !== "active" || !passwordOk) {
+      // The reservation row remains as the failure record.
+      await maybeCleanupLoginAttempts(env);
       return error("メールアドレスかパスワードが正しくありません", 401);
     }
-    await clearLoginFailures(env, email);
+    await clearLoginFailures(env, email, reservation);
     // Transparently upgrade older hashes to the current iteration count.
     if (storedIterations(user.password_hash) < PBKDF2_ITERATIONS) {
       await env.DB.prepare("UPDATE users SET password_hash = ? WHERE id = ?")
