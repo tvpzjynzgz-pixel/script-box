@@ -609,3 +609,37 @@ test("streaming body limit: missing/understated Content-Length and oversized str
   res = await handleRequest(streamRequest([over]), env2);
   assert.equal(res.status, 413);
 });
+
+
+test("oversized stream triggers underlying source cancel()", async () => {
+  const env = { DB: fakeD1(), SETUP_TOKEN: "test-setup-token" };
+  let cancelled = false;
+  let pulls = 0;
+  const stream = new ReadableStream({
+    pull(controller) {
+      pulls += 1;
+      // Endless 8KB chunks: only cancellation can stop this stream.
+      controller.enqueue(new TextEncoder().encode("x".repeat(8192)));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const req = new Request("https://example.test/api/setup", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-app-request": "1",
+      origin: "https://example.test",
+      "sec-fetch-site": "same-origin",
+      "x-setup-token": "test-setup-token",
+    },
+    body: stream,
+    duplex: "half",
+  });
+  const res = await handleRequest(req, env);
+  assert.equal(res.status, 413);
+  assert.equal(cancelled, true);
+  // The reader stopped shortly after crossing 16KB instead of draining.
+  assert.ok(pulls <= 5, `expected few pulls, got ${pulls}`);
+});
