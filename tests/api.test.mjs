@@ -729,6 +729,13 @@ test("login timing does not reveal whether the account exists", async () => {
   // Compare medians: both branches must run a full verification, so neither
   // median may be dramatically faster than the other. Distinct IPs keep the
   // rate limiter and progressive delay out of the measurement.
+  //
+  // NOTE: This is a local regression check only. It is NOT a proof of
+  // constant-time behavior: it runs against an in-memory fake D1 on a
+  // developer machine, with coarse thresholds, and cannot rule out smaller
+  // timing differences or side channels in the real D1 / Workers
+  // environment. Real-environment parallel/timing verification is still
+  // outstanding (see PR #9).
   await timedLogin("nobody@example.com");
   await timedLogin("admin@example.com");
   const existingSamples = [];
