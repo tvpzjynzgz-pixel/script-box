@@ -127,8 +127,11 @@ function mutateHeader(encrypted, mutate) {
 
 test("header tampering and invalid KDF/salt/IV parameters are rejected", () => {
   const encrypted = encryptBuffer(Buffer.from("hello"), PASSPHRASE);
-  // AAD: changing a still-valid parameter breaks header authentication.
-  assert.throws(() => decryptBuffer(mutateHeader(encrypted, (h) => { h.kdf_params.N = 32768; }), PASSPHRASE), /decryption failed/);
+  // Allowlist: any scrypt parameter set other than the pinned v2 set is
+  // rejected before key derivation, even if it is in a plausible range.
+  assert.throws(() => decryptBuffer(mutateHeader(encrypted, (h) => { h.kdf_params.N = 32768; }), PASSPHRASE), /allowlist/);
+  assert.throws(() => decryptBuffer(mutateHeader(encrypted, (h) => { h.kdf_params.N = 131072; }), PASSPHRASE), /allowlist/);
+  assert.throws(() => decryptBuffer(mutateHeader(encrypted, (h) => { h.kdf_params.p = 2; }), PASSPHRASE), /allowlist/);
   assert.throws(() => decryptBuffer(mutateHeader(encrypted, (h) => { h.created_at = "2026-01-01T00:00:00.000Z"; }), PASSPHRASE), /decryption failed/);
   // Strict validation: out-of-range / malformed values rejected before KDF.
   for (const mutate of [
@@ -187,6 +190,103 @@ test("backup file creation is exclusive and cleans up partial files", () => {
     const blocked = join(dir, "blocked.enc");
     mkdirSync(blocked);
     assert.throws(() => writeBackupFile(blocked, Buffer.from("data")), /refusing to overwrite/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+import { readdirSync, statSync } from "node:fs";
+import { createAgeBackup, recoverRestoreJournals, restoreAgeBackup } from "../scripts/backup-lib.mjs";
+
+test("interrupted restore is rolled back from the journal on the next run", () => {
+  const dir = mkdtempSync(join(tmpdir(), "script-box-backup-"));
+  try {
+    const srcImages = join(dir, "src-images");
+    mkdirSync(srcImages, { recursive: true });
+    writeFileSync(join(srcImages, "a.png"), "a");
+    writeFileSync(join(srcImages, "b.png"), "b");
+    const encrypted = createBackup({ sqlText: "CREATE TABLE t (id INTEGER);\n", imagesDir: srcImages, passphrase: PASSPHRASE });
+    const dbPath = join(dir, "restored.db");
+    const imagesDir = join(dir, "images");
+    // Simulate a hard process stop after the first file is committed.
+    const crash = new Error("simulated crash");
+    crash.simulateCrash = true;
+    assert.throws(
+      () => restoreBackup({
+        data: encrypted, passphrase: PASSPHRASE, sqlitePath: dbPath, imagesDir,
+        hooks: { afterCommit: (count) => { if (count === 1) throw crash; } },
+      }),
+      /simulated crash/,
+    );
+    // The first committed file and the journal remain, as after a kill.
+    assert.equal(existsSync(dbPath), true);
+    assert.equal(readdirSync(dir).some((e) => e.startsWith(".script-box-restore-journal-")), true);
+    // Recovery rolls the partial restore back.
+    assert.equal(recoverRestoreJournals(dir), 1);
+    assert.equal(existsSync(dbPath), false);
+    assert.equal(readdirSync(dir).some((e) => e.startsWith(".script-box-restore-")), false);
+    // A fresh restore then succeeds.
+    const result = restoreBackup({ data: encrypted, passphrase: PASSPHRASE, sqlitePath: dbPath, imagesDir });
+    assert.equal(result.restoredImages, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("restore works across filesystems (hard-link fallback) and via copy commit", () => {
+  const dir = mkdtempSync(join(tmpdir(), "script-box-backup-"));
+  const shm = "/dev/shm";
+  const crossDir = existsSync(shm) && statSync(shm).dev !== statSync(dir).dev
+    ? mkdtempSync(join(shm, "script-box-backup-"))
+    : null;
+  try {
+    const srcImages = join(dir, "src-images");
+    mkdirSync(srcImages, { recursive: true });
+    writeFileSync(join(srcImages, "a.png"), "cross-fs");
+    const encrypted = createBackup({ sqlText: "CREATE TABLE t (id INTEGER);\n", imagesDir: srcImages, passphrase: PASSPHRASE });
+    // Images land on a different filesystem than the staging directory:
+    // link() fails with EXDEV and the exclusive-copy fallback must engage.
+    const imagesDir = join(crossDir ?? dir, "images");
+    const result = restoreBackup({
+      data: encrypted, passphrase: PASSPHRASE,
+      sqlitePath: join(dir, "restored.db"), imagesDir,
+    });
+    assert.equal(result.restoredImages, 1);
+    assert.equal(readFileSync(join(imagesDir, "a.png"), "utf8"), "cross-fs");
+    // Explicit copy commit (filesystems without hard links) also works and
+    // still refuses to overwrite.
+    const db2 = join(dir, "restored2.db");
+    restoreBackup({ data: encrypted, passphrase: PASSPHRASE, sqlitePath: db2, commitViaCopy: true });
+    assert.equal(existsSync(db2), true);
+    assert.throws(
+      () => restoreBackup({ data: encrypted, passphrase: PASSPHRASE, sqlitePath: db2, commitViaCopy: true }),
+      /refusing to overwrite/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    if (crossDir) rmSync(crossDir, { recursive: true, force: true });
+  }
+});
+
+test("age public-key backup round-trips and rejects a wrong identity", async () => {
+  const age = await import("age-encryption");
+  const identity = await age.generateIdentity();
+  const recipient = await age.identityToRecipient(identity);
+  const dir = mkdtempSync(join(tmpdir(), "script-box-backup-"));
+  try {
+    const dbPath = join(dir, "source.db");
+    makeDummyDb(dbPath);
+    const encrypted = await createAgeBackup({ sqlitePath: dbPath, recipient });
+    assert.equal(encrypted.includes(Buffer.from("dummy@example.test")), false);
+    const restoredDb = join(dir, "restored.db");
+    await restoreAgeBackup({ data: encrypted, identity, sqlitePath: restoredDb });
+    assert.deepEqual(snapshot(restoredDb), snapshot(dbPath));
+    const otherIdentity = await age.generateIdentity();
+    await assert.rejects(
+      () => restoreAgeBackup({ data: encrypted, identity: otherIdentity, sqlitePath: join(dir, "nope.db") }),
+      /age decryption failed/,
+    );
+    await assert.rejects(() => createAgeBackup({ sqlText: "SELECT 1;", recipient: "not-a-key" }), /age recipient/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

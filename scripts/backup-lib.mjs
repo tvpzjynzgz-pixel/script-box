@@ -14,12 +14,21 @@
 // No passphrase or key material is ever written to the backup file.
 
 import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, copyFileSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 const MAGIC = "SBKB1\n";
 const SCRYPT_PARAMS = { N: 65536, r: 8, p: 1, maxmem: 128 * 1024 * 1024 };
+// scrypt parameters are pinned to a per-format-version allowlist. A header
+// may only carry exactly one of these parameter sets; anything else is
+// rejected before key derivation. Raising the cost requires a new format
+// version (and a new allowlist entry), never a free-form header value.
+const SCRYPT_ALLOWLIST = {
+  1: [{ N: 65536, r: 8, p: 1 }],
+  2: [{ N: 65536, r: 8, p: 1 }],
+};
 const MIN_PASSPHRASE_LENGTH = 16;
 const HEADER_KEYS = ["format","version","cipher","kdf","kdf_params","salt","iv","plaintext_sha256","created_at"];
 const MAX_HEADER_BYTES = 4096;
@@ -58,16 +67,11 @@ function validateHeader(header) {
       JSON.stringify(Object.keys(kp).sort()) !== JSON.stringify(["N","p","r"])) {
     throw new Error("invalid backup header: kdf_params");
   }
-  const { N, r, p: par } = kp;
-  if (!Number.isSafeInteger(N) || N < 16384 || N > 262144 || (N & (N - 1)) !== 0) {
-    throw new Error("invalid backup header: scrypt N out of range");
-  }
-  if (r !== 8) throw new Error("invalid backup header: scrypt r must be 8");
-  if (!Number.isSafeInteger(par) || par < 1 || par > 4) {
-    throw new Error("invalid backup header: scrypt p out of range");
-  }
-  if (128 * N * r * par > 256 * 1024 * 1024) {
-    throw new Error("invalid backup header: scrypt memory requirement too large");
+  const allowed = SCRYPT_ALLOWLIST[header.version] ?? [];
+  if (!allowed.some((a) => a.N === kp.N && a.r === kp.r && a.p === kp.p)) {
+    throw new Error(
+      `invalid backup header: scrypt parameters not in the v${header.version} allowlist`,
+    );
   }
   const salt = canonicalBase64(header.salt, 16, "salt");
   const iv = canonicalBase64(header.iv, 12, "iv");
@@ -224,17 +228,60 @@ function collectImages(imagesDir) {
 // Exactly one of `sqlitePath` (local DB file) or `sqlText` (e.g. the output
 // of `wrangler d1 export`) must be given. `imagesDir` optionally adds image
 // files (the future R2 objects, exported to a local directory first).
-export function createBackup({ sqlitePath, sqlText, imagesDir, passphrase }) {
+function buildBundle({ sqlitePath, sqlText, imagesDir }) {
   if (Boolean(sqlitePath) === Boolean(sqlText)) {
     throw new Error("specify exactly one of sqlitePath or sqlText");
   }
-  const bundle = {
+  return {
     version: 1,
     created_at: new Date().toISOString(),
     database_sql: sqlitePath ? dumpSqlite(sqlitePath) : sqlText,
     images: imagesDir ? collectImages(imagesDir) : [],
   };
+}
+
+export function createBackup({ sqlitePath, sqlText, imagesDir, passphrase }) {
+  const bundle = buildBundle({ sqlitePath, sqlText, imagesDir });
   return encryptBuffer(Buffer.from(JSON.stringify(bundle), "utf8"), passphrase);
+}
+
+// --- age public-key encryption ----------------------------------------------
+// Uses the maintained `age-encryption` package (typage, by the age author;
+// dependencies are the audited noble/scure libraries). Only the public
+// recipient key is needed to encrypt, so the automated backup environment
+// never holds a secret that can decrypt backups. The identity (secret key)
+// is used only for restore, outside the automated environment.
+export async function createAgeBackup({ sqlitePath, sqlText, imagesDir, recipient }) {
+  if (!recipient || typeof recipient !== "string" || !recipient.startsWith("age1")) {
+    throw new Error("an age recipient public key (age1...) is required");
+  }
+  const age = await import("age-encryption");
+  const bundle = buildBundle({ sqlitePath, sqlText, imagesDir });
+  const encrypter = new age.Encrypter();
+  encrypter.addRecipient(recipient); // throws on a malformed recipient
+  return Buffer.from(await encrypter.encrypt(JSON.stringify(bundle)));
+}
+
+export async function decryptAgeBackup(data, identity) {
+  if (!identity || typeof identity !== "string" || !identity.startsWith("AGE-SECRET-KEY-")) {
+    throw new Error("an age identity (AGE-SECRET-KEY-...) is required");
+  }
+  const age = await import("age-encryption");
+  const decrypter = new age.Decrypter();
+  decrypter.addIdentity(identity); // throws on a malformed identity
+  let plaintext;
+  try {
+    plaintext = await decrypter.decrypt(data, "text");
+  } catch {
+    throw new Error("age decryption failed (wrong identity or corrupted backup)");
+  }
+  let bundle;
+  try {
+    bundle = JSON.parse(plaintext);
+  } catch {
+    throw new Error("unsupported backup bundle contents");
+  }
+  return bundle;
 }
 
 // Write a new backup file exclusively: fail if it already exists, and
@@ -288,16 +335,83 @@ function assertNoSymlinkComponents(root, dest) {
 }
 
 // Move a staged file into place without overwriting: link() fails with
-// EEXIST if the destination appeared in the meantime.
-function commitStagedFile(staged, dest) {
+// EEXIST if the destination appeared in the meantime. When staging and the
+// destination are on different filesystems (link() -> EXDEV, or the
+// filesystem has no hard links), fall back to an exclusive copy + fsync.
+// The copy is still exclusive (COPYFILE_EXCL), so an existing destination
+// is never overwritten; a failed copy removes the partial destination.
+export function commitStagedFile(staged, dest, { forceCopy = false } = {}) {
   mkdirSync(dirname(dest), { recursive: true });
+  if (!forceCopy) {
+    try {
+      linkSync(staged, dest);
+      unlinkSync(staged);
+      return;
+    } catch (err) {
+      if (err.code === "EEXIST") throw new Error(`refusing to overwrite existing file: ${dest}`);
+      if (err.code !== "EXDEV" && err.code !== "EPERM" && err.code !== "ENOTSUP") throw err;
+      // fall through to the copy path
+    }
+  }
   try {
-    linkSync(staged, dest);
+    copyFileSync(staged, dest, constants.COPYFILE_EXCL);
   } catch (err) {
     if (err.code === "EEXIST") throw new Error(`refusing to overwrite existing file: ${dest}`);
+    try { unlinkSync(dest); } catch {}
     throw err;
   }
+  const fd = openSync(dest, "r");
+  try { fsyncSync(fd); } finally { closeSync(fd); }
   unlinkSync(staged);
+}
+
+// --- Restore crash recovery -------------------------------------------------
+// Before committing, restore writes a journal file next to the first target
+// recording the staging directory, every planned destination, and (updated
+// after each commit, with fsync) the destinations already committed. If the
+// process dies mid-commit, the next restore run (or recoverRestoreJournals)
+// finds the journal and rolls back: committed files are removed, the staging
+// directory is deleted, and the journal is cleared. Restore never overwrites
+// pre-existing files, so every committed destination is safe to remove.
+const JOURNAL_PREFIX = ".script-box-restore-journal-";
+
+function writeJournal(journalPath, journal) {
+  const tmp = `${journalPath}.tmp`;
+  const fd = openSync(tmp, "w", 0o600);
+  try {
+    writeSync(fd, JSON.stringify(journal));
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tmp, journalPath);
+}
+
+export function recoverRestoreJournals(dir) {
+  let recovered = 0;
+  let entries;
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return 0;
+  }
+  for (const entry of entries) {
+    if (!entry.startsWith(JOURNAL_PREFIX) || !entry.endsWith(".json")) continue;
+    const journalPath = join(dir, entry);
+    let journal;
+    try {
+      journal = JSON.parse(readFileSync(journalPath, "utf8"));
+    } catch {
+      continue; // unreadable journal: leave it for manual inspection
+    }
+    for (const dest of journal.committed ?? []) {
+      try { unlinkSync(dest); } catch {}
+    }
+    if (journal.stageDir) rmSync(journal.stageDir, { recursive: true, force: true });
+    try { unlinkSync(journalPath); } catch {}
+    recovered += 1;
+  }
+  return recovered;
 }
 
 // Decrypt a backup bundle and restore it.
@@ -305,7 +419,7 @@ function commitStagedFile(staged, dest) {
 // targets; only then are files committed (exclusively, never overwriting).
 // If anything fails before or during commit, staged/partial output is
 // removed and pre-existing data is left untouched.
-export function restoreBackup({ data, passphrase, sqlitePath, sqlOutPath, imagesDir }) {
+export function restoreBackup({ data, passphrase, sqlitePath, sqlOutPath, imagesDir, commitViaCopy = false, hooks = {} }) {
   const { plaintext, header } = decryptBuffer(data, passphrase);
   let bundle;
   try {
@@ -313,6 +427,15 @@ export function restoreBackup({ data, passphrase, sqlitePath, sqlOutPath, images
   } catch {
     throw new Error("unsupported backup bundle contents");
   }
+  return { header, ...restoreBundle(bundle, { sqlitePath, sqlOutPath, imagesDir, commitViaCopy, hooks }) };
+}
+
+export async function restoreAgeBackup({ data, identity, sqlitePath, sqlOutPath, imagesDir, commitViaCopy = false, hooks = {} }) {
+  const bundle = await decryptAgeBackup(data, identity);
+  return restoreBundle(bundle, { sqlitePath, sqlOutPath, imagesDir, commitViaCopy, hooks });
+}
+
+function restoreBundle(bundle, { sqlitePath, sqlOutPath, imagesDir, commitViaCopy = false, hooks = {} }) {
   if (!bundle || bundle.version !== 1 || typeof bundle.database_sql !== "string" ||
       !Array.isArray(bundle.images)) {
     throw new Error("unsupported backup bundle contents");
@@ -347,8 +470,14 @@ export function restoreBackup({ data, passphrase, sqlitePath, sqlOutPath, images
   // Stage in a temp directory beside the first target (same filesystem).
   const stageBase = dirname(targets[0] ?? imagesRoot ?? process.cwd());
   mkdirSync(stageBase, { recursive: true });
+  // Roll back any interrupted restore from a previous run first.
+  recoverRestoreJournals(stageBase);
+  if (imagesRoot && imagesRoot !== stageBase) recoverRestoreJournals(imagesRoot);
   const stageDir = mkdtempSync(join(stageBase, ".script-box-restore-"));
+  const journalPath = join(stageBase, `${JOURNAL_PREFIX}${randomUUID()}.json`);
+  const journal = { stageDir, planned: [], committed: [], started_at: new Date().toISOString() };
   const committed = [];
+  let crashed = false;
   try {
     const staged = [];
     if (sqlitePath) {
@@ -376,19 +505,35 @@ export function restoreBackup({ data, passphrase, sqlitePath, sqlOutPath, images
         staged.push([stagedImage, resolve(imagesRoot, image.key)]);
       }
     }
+    // Record the plan in the journal before committing anything, so a
+    // process stop mid-commit can be rolled back by the next run.
+    journal.planned = staged.map(([, dest]) => dest);
+    writeJournal(journalPath, journal);
     // Re-check symlinks right before commit (TOCTOU narrowing), then commit.
-    for (const [, dest] of staged) {
+    for (const [stagedPath, dest] of staged) {
       if (imagesRoot && dest.startsWith(imagesRoot + sep)) assertNoSymlinkComponents(imagesRoot, dest);
-      commitStagedFile(staged.find(([, d]) => d === dest)[0], dest);
+      commitStagedFile(stagedPath, dest, { forceCopy: commitViaCopy });
       committed.push(dest);
+      journal.committed = [...committed];
+      writeJournal(journalPath, journal);
+      // Test hook: simulate a hard process stop mid-commit. A thrown error
+      // with `simulateCrash` skips rollback and journal cleanup, exactly
+      // like a killed process; recovery then happens via the journal.
+      hooks.afterCommit?.(committed.length);
     }
+    try { unlinkSync(journalPath); } catch {}
   } catch (err) {
+    if (err?.simulateCrash) {
+      crashed = true;
+      throw err;
+    }
     for (const dest of committed) { try { unlinkSync(dest); } catch {} }
+    try { unlinkSync(journalPath); } catch {}
     throw err;
   } finally {
-    rmSync(stageDir, { recursive: true, force: true });
+    if (!crashed) rmSync(stageDir, { recursive: true, force: true });
   }
-  return { header, createdAt: bundle.created_at, restoredImages: imagesRoot ? bundle.images.length : 0 };
+  return { createdAt: bundle.created_at, restoredImages: imagesRoot ? bundle.images.length : 0 };
 }
 
 export function parseArgs(argv) {

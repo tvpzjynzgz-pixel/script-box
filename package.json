@@ -8,5 +8,8 @@
     "backup": "node scripts/backup.mjs",
     "restore": "node scripts/restore.mjs"
   },
-  "type": "module"
+  "type": "module",
+  "dependencies": {
+    "age-encryption": "0.4.0"
+  }
 }
