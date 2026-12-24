@@ -2,9 +2,11 @@
 
 export const SESSION_COOKIE = "session";
 export const SESSION_DAYS = 30;
-// Workers Free has a tight CPU budget per request, so the iteration count is
-// deliberately modest for the minimal build. Revisit before production use.
-export const PBKDF2_ITERATIONS = 10000;
+// Cloudflare Workers (workerd) caps PBKDF2 iterations at 100,000 in WebCrypto,
+// so this is the maximum available on the free stack. OWASP recommends more for
+// PBKDF2-HMAC-SHA256; the login rate limit compensates in part. Revisit if the
+// runtime cap or hosting changes.
+export const PBKDF2_ITERATIONS = 100000;
 
 const encoder = new TextEncoder();
 
@@ -53,7 +55,7 @@ export async function verifyPassword(password, stored) {
   const parts = String(stored || "").split("$");
   if (parts.length !== 4 || parts[0] !== "pbkdf2-sha256") return false;
   const iterations = Number(parts[1]);
-  if (!Number.isInteger(iterations) || iterations < 1) return false;
+  if (!Number.isInteger(iterations) || iterations < 1 || iterations > 100000) return false;
   const expected = fromBase64Url(parts[3]);
   const actual = await derive(password, fromBase64Url(parts[2]), iterations);
   if (actual.length !== expected.length) return false;

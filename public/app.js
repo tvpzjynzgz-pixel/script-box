@@ -10,7 +10,7 @@ function showMessage(text = "") {
 
 async function api(path, options = {}) {
   const response = await fetch(path, {
-    headers: { "content-type": "application/json", ...(options.headers || {}) },
+    headers: { "content-type": "application/json", "x-app-request": "1", ...(options.headers || {}) },
     ...options,
   });
   const data = await response.json().catch(() => ({}));

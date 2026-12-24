@@ -8,7 +8,9 @@ import { handleRequest } from "../functions/api/[[path]].js";
 // Minimal D1-compatible adapter over node:sqlite for local tests.
 function fakeD1() {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../migrations/0001_init.sql", import.meta.url), "utf8"));
+  for (const file of ["0001_init.sql", "0002_login_attempts.sql"]) {
+    db.exec(readFileSync(new URL(`../migrations/${file}`, import.meta.url), "utf8"));
+  }
   return {
     prepare(sql) {
       const statement = db.prepare(sql);
@@ -25,8 +27,8 @@ function fakeD1() {
           return { results: statement.all(...binds) };
         },
         async run() {
-          statement.run(...binds);
-          return { success: true };
+          const result = statement.run(...binds);
+          return { success: true, meta: { changes: Number(result.changes) } };
         },
       };
     },
@@ -38,6 +40,8 @@ function request(path, { method = "GET", body, cookie, headers = {} } = {}) {
     method,
     headers: {
       "content-type": "application/json",
+      "x-app-request": "1",
+      origin: "https://example.test",
       ...(cookie ? { cookie } : {}),
       ...headers,
     },
@@ -158,4 +162,109 @@ test("invite-only flow: setup, invite, register, login, script list visibility",
   data = await res.json();
   assert.equal(data.user.display_name, "メンバーA");
   assert.equal(data.user.email, undefined);
+});
+
+
+test("password hashing uses the Workers maximum iteration count", async () => {
+  const { hashPassword, verifyPassword, PBKDF2_ITERATIONS } =
+    await import("../functions/_lib/core.js");
+  assert.equal(PBKDF2_ITERATIONS, 100000);
+  const stored = await hashPassword("correct horse battery");
+  assert.match(stored, /^pbkdf2-sha256\$100000\$/);
+  assert.equal(await verifyPassword("correct horse battery", stored), true);
+  assert.equal(await verifyPassword("wrong", stored), false);
+});
+
+test("login attempts are rate limited", async () => {
+  const env = { DB: fakeD1(), SETUP_TOKEN: "test-setup-token" };
+  let res = await handleRequest(request("/api/setup", {
+    method: "POST",
+    headers: { "x-setup-token": "test-setup-token" },
+    body: { email: "admin@example.com", password: "admin-password-1" },
+  }), env);
+  assert.equal(res.status, 200);
+
+  for (let i = 0; i < 5; i++) {
+    res = await handleRequest(request("/api/login", {
+      method: "POST",
+      body: { email: "admin@example.com", password: "wrong-password" },
+    }), env);
+    assert.equal(res.status, 401);
+  }
+  // Even the correct password is blocked during the window.
+  res = await handleRequest(request("/api/login", {
+    method: "POST",
+    body: { email: "admin@example.com", password: "admin-password-1" },
+  }), env);
+  assert.equal(res.status, 429);
+  assert.ok(res.headers.get("retry-after"));
+});
+
+test("an invite code cannot be used twice concurrently", async () => {
+  const env = { DB: fakeD1(), SETUP_TOKEN: "test-setup-token" };
+  let res = await handleRequest(request("/api/setup", {
+    method: "POST",
+    headers: { "x-setup-token": "test-setup-token" },
+    body: { email: "admin@example.com", password: "admin-password-1" },
+  }), env);
+  const adminCookie = sessionCookie(res);
+
+  res = await handleRequest(request("/api/invites", {
+    method: "POST", cookie: adminCookie, body: {},
+  }), env);
+  const { invite } = await res.json();
+
+  const attempts = await Promise.all([
+    handleRequest(request("/api/register", {
+      method: "POST",
+      body: { invite_code: invite.code, email: "a@example.com", password: "member-password-1" },
+    }), env),
+    handleRequest(request("/api/register", {
+      method: "POST",
+      body: { invite_code: invite.code, email: "b@example.com", password: "member-password-1" },
+    }), env),
+  ]);
+  assert.deepEqual(attempts.map((r) => r.status).sort(), [200, 403]);
+});
+
+test("mutations require same-origin and the custom header (CSRF)", async () => {
+  const env = { DB: fakeD1(), SETUP_TOKEN: "test-setup-token" };
+  let res = await handleRequest(request("/api/setup", {
+    method: "POST",
+    headers: { "x-setup-token": "test-setup-token" },
+    body: { email: "admin@example.com", password: "admin-password-1" },
+  }), env);
+  const adminCookie = sessionCookie(res);
+
+  // Cross-site Origin is rejected even with a valid session.
+  res = await handleRequest(request("/api/scripts", {
+    method: "POST", cookie: adminCookie,
+    headers: { origin: "https://evil.example" },
+    body: { title: "不正投稿", status: "published" },
+  }), env);
+  assert.equal(res.status, 403);
+
+  // Missing custom header (as in a cross-site form post) is rejected.
+  const noHeader = new Request("https://example.test/api/scripts", {
+    method: "POST",
+    headers: { "content-type": "application/json", cookie: adminCookie },
+    body: JSON.stringify({ title: "不正投稿", status: "published" }),
+  });
+  res = await handleRequest(noHeader, env);
+  assert.equal(res.status, 403);
+
+  // Sec-Fetch-Site: cross-site is rejected.
+  res = await handleRequest(request("/api/scripts", {
+    method: "POST", cookie: adminCookie,
+    headers: { "sec-fetch-site": "cross-site" },
+    body: { title: "不正投稿", status: "published" },
+  }), env);
+  assert.equal(res.status, 403);
+
+  // A normal same-origin request still works.
+  res = await handleRequest(request("/api/scripts", {
+    method: "POST", cookie: adminCookie,
+    body: { title: "正規投稿", status: "published" },
+  }), env);
+  assert.equal(res.status, 201);
 });

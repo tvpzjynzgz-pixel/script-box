@@ -12,6 +12,7 @@ import {
   sessionCookie,
   sha256Hex,
   verifyPassword,
+  PBKDF2_ITERATIONS,
   SESSION_COOKIE,
   SESSION_DAYS,
 } from "../_lib/core.js";
@@ -24,14 +25,59 @@ async function readJson(request) {
   }
 }
 
-function checkMutationOrigin(request) {
+// CSRF protection for mutations:
+// - Origin, when present, must match this host.
+// - Sec-Fetch-Site, when present, must not be cross-site.
+// - A custom header is required; cross-site forms cannot set one, and
+//   cross-site fetch with one triggers a CORS preflight we never approve.
+// The setup endpoint is exempt because it requires its own secret header.
+function checkMutation(request) {
   const origin = request.headers.get("origin");
-  if (!origin) return true;
-  try {
-    return new URL(origin).host === new URL(request.url).host;
-  } catch {
-    return false;
+  if (origin) {
+    try {
+      if (new URL(origin).host !== new URL(request.url).host) return false;
+    } catch {
+      return false;
+    }
   }
+  const fetchSite = request.headers.get("sec-fetch-site");
+  if (fetchSite && !["same-origin", "same-site", "none"].includes(fetchSite)) return false;
+  if (request.headers.get("x-app-request") !== "1") return false;
+  return true;
+}
+
+const LOGIN_WINDOW_MINUTES = 15;
+const LOGIN_MAX_FAILURES = 5;
+const LOGIN_MAX_FAILURES_PER_IP = 20;
+
+async function clientIpHash(request) {
+  const ip = request.headers.get("cf-connecting-ip") || "unknown";
+  return sha256Hex(ip);
+}
+
+async function loginBlocked(request, env, email) {
+  const since = new Date(Date.now() - LOGIN_WINDOW_MINUTES * 60000).toISOString();
+  const ipHash = await clientIpHash(request);
+  const byEmail = await env.DB.prepare(
+    `SELECT COUNT(*) AS n FROM login_attempts
+     WHERE email = ? AND ip_hash = ? AND success = 0 AND created_at > ?
+       AND created_at > COALESCE(
+         (SELECT MAX(created_at) FROM login_attempts WHERE email = ? AND success = 1), '')`,
+  ).bind(email, ipHash, since, email).first();
+  if (byEmail.n >= LOGIN_MAX_FAILURES) return true;
+  const byIp = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM login_attempts WHERE ip_hash = ? AND success = 0 AND created_at > ?",
+  ).bind(ipHash, since).first();
+  return byIp.n >= LOGIN_MAX_FAILURES_PER_IP;
+}
+
+async function recordLoginAttempt(request, env, email, success) {
+  await env.DB.prepare(
+    "INSERT INTO login_attempts (id, email, ip_hash, success, created_at) VALUES (?, ?, ?, ?, ?)",
+  ).bind(crypto.randomUUID(), email, await clientIpHash(request), success ? 1 : 0, nowIso()).run();
+  // Opportunistic cleanup so the table stays small on the free tier.
+  const cutoff = new Date(Date.now() - 86400000).toISOString();
+  await env.DB.prepare("DELETE FROM login_attempts WHERE created_at < ?").bind(cutoff).run();
 }
 
 async function currentUser(request, env) {
@@ -86,7 +132,7 @@ export async function handleRequest(request, env) {
   const method = request.method;
 
   if (!env.DB) return error("データベースが未設定です", 503);
-  if (method !== "GET" && !checkMutationOrigin(request)) return error("不正なリクエストです", 403);
+  if (method !== "GET" && path !== "/setup" && !checkMutation(request)) return error("不正なリクエストです", 403);
 
   // First-admin bootstrap. Requires the SETUP_TOKEN secret and an empty users table.
   if (method === "POST" && path === "/setup") {
@@ -107,17 +153,29 @@ export async function handleRequest(request, env) {
     const invalid = validateCredentials(body);
     if (invalid) return error(invalid);
     if (!body.invite_code) return error("招待コードが必要です");
-    const codeHash = await sha256Hex(String(body.invite_code));
-    const invite = await env.DB.prepare(
-      `SELECT * FROM invites WHERE code_hash = ? AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
-    ).bind(codeHash, nowIso()).first();
-    if (!invite) return error("招待コードが無効か、期限切れです", 403);
     const existing = await env.DB.prepare("SELECT id FROM users WHERE email = ?")
       .bind(body.email.toLowerCase()).first();
     if (existing) return error("このメールアドレスは登録済みです", 409);
-    const user = await createUser(env, { ...body, displayName: body.display_name, role: "member" });
-    await env.DB.prepare("UPDATE invites SET used_at = ?, used_by = ? WHERE id = ?")
-      .bind(nowIso(), user.id, invite.id).run();
+    // Claim the invite atomically: only one concurrent registration can win.
+    const codeHash = await sha256Hex(String(body.invite_code));
+    const claim = await env.DB.prepare(
+      `UPDATE invites SET used_at = ?
+       WHERE code_hash = ? AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
+    ).bind(nowIso(), codeHash, nowIso()).run();
+    if (!claim.meta || claim.meta.changes !== 1) {
+      return error("招待コードが無効か、期限切れです", 403);
+    }
+    let user;
+    try {
+      user = await createUser(env, { ...body, displayName: body.display_name, role: "member" });
+    } catch (err) {
+      // Roll the claim back so the invite is not burned by a failed signup.
+      await env.DB.prepare("UPDATE invites SET used_at = NULL WHERE code_hash = ?")
+        .bind(codeHash).run();
+      throw err;
+    }
+    await env.DB.prepare("UPDATE invites SET used_by = ? WHERE code_hash = ?")
+      .bind(user.id, codeHash).run();
     return startSession(request, env, user);
   }
 
@@ -126,10 +184,26 @@ export async function handleRequest(request, env) {
     if (!body || !isValidEmail(body.email) || typeof body.password !== "string") {
       return error("メールアドレスかパスワードが正しくありません", 401);
     }
+    const email = body.email.toLowerCase();
+    if (await loginBlocked(request, env, email)) {
+      return json(
+        { error: "ログイン試行が多すぎます。しばらく待ってから再試行してください" },
+        429,
+        { "retry-after": String(LOGIN_WINDOW_MINUTES * 60) },
+      );
+    }
     const user = await env.DB.prepare("SELECT * FROM users WHERE email = ?")
-      .bind(body.email.toLowerCase()).first();
+      .bind(email).first();
     if (!user || user.status !== "active" || !(await verifyPassword(body.password, user.password_hash))) {
+      await recordLoginAttempt(request, env, email, false);
       return error("メールアドレスかパスワードが正しくありません", 401);
+    }
+    await recordLoginAttempt(request, env, email, true);
+    // Transparently upgrade older hashes to the current iteration count.
+    const storedIterations = Number(String(user.password_hash).split("$")[1]);
+    if (storedIterations < PBKDF2_ITERATIONS) {
+      await env.DB.prepare("UPDATE users SET password_hash = ? WHERE id = ?")
+        .bind(await hashPassword(body.password), user.id).run();
     }
     return startSession(request, env, user);
   }
