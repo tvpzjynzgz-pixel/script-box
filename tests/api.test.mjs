@@ -711,27 +711,44 @@ test("login timing does not reveal whether the account exists", async () => {
   // Disable the account directly to also cover the disabled branch.
   env.DB._db.prepare("UPDATE users SET status = 'disabled' WHERE email = 'admin@example.com'").run();
 
-  async function timedLogin(email, ip) {
-    const started = Date.now();
+  let ipCounter = 0;
+  async function timedLogin(email) {
+    ipCounter += 1;
+    const started = performance.now();
     const res = await handleRequest(request("/api/login", {
       method: "POST",
-      headers: { "cf-connecting-ip": ip },
+      headers: { "cf-connecting-ip": `203.0.113.${ipCounter}` },
       body: { email, password: "wrong-password" },
     }), env);
     assert.equal(res.status, 401);
-    return Date.now() - started;
+    return performance.now() - started;
   }
 
-  // Warm up, then compare a disabled existing account (real hash) with a
-  // nonexistent account (dummy hash). Both must run a full verification, so
-  // neither may be dramatically faster than the other.
-  await timedLogin("nobody@example.com", "203.0.113.1");
-  const existingMs = await timedLogin("admin@example.com", "203.0.113.2");
-  const missingMs = await timedLogin("nobody@example.com", "203.0.113.3");
+  // Warm up both branches, then measure several rounds, alternating which
+  // branch goes first so order effects (JIT, caching) do not bias one side.
+  // Compare medians: both branches must run a full verification, so neither
+  // median may be dramatically faster than the other. Distinct IPs keep the
+  // rate limiter and progressive delay out of the measurement.
+  await timedLogin("nobody@example.com");
+  await timedLogin("admin@example.com");
+  const existingSamples = [];
+  const missingSamples = [];
+  for (let round = 0; round < 5; round += 1) {
+    if (round % 2 === 0) {
+      existingSamples.push(await timedLogin("admin@example.com"));
+      missingSamples.push(await timedLogin("nobody@example.com"));
+    } else {
+      missingSamples.push(await timedLogin("nobody@example.com"));
+      existingSamples.push(await timedLogin("admin@example.com"));
+    }
+  }
+  const median = (xs) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
+  const existingMs = median(existingSamples);
+  const missingMs = median(missingSamples);
   assert.ok(missingMs >= existingMs * 0.5,
-    `nonexistent account too fast: ${missingMs}ms vs existing ${existingMs}ms`);
+    `nonexistent account too fast: median ${missingMs}ms vs existing ${existingMs}ms`);
   assert.ok(existingMs >= missingMs * 0.5,
-    `existing account too fast: ${existingMs}ms vs nonexistent ${missingMs}ms`);
+    `existing account too fast: median ${existingMs}ms vs nonexistent ${missingMs}ms`);
 });
 
 test("successful login does not clear reservations made after it started", async () => {
@@ -753,4 +770,48 @@ test("successful login does not clear reservations made after it started", async
   assert.equal(res.status, 200);
   const rows = env.DB._db.prepare("SELECT id FROM login_attempts").all();
   assert.deepEqual(rows.map((r) => r.id), ["future-row"]);
+});
+
+test("successful login keeps other reservations from the same millisecond", async () => {
+  const env = { DB: fakeD1(), SETUP_TOKEN: "test-setup-token" };
+  await setupAdmin(env);
+
+  // Freeze the clock so the owner's reservation and a parallel attacker's
+  // reservation share the exact same millisecond timestamp. Deleting by
+  // timestamp (created_at <= reservation time) would erase the attacker's
+  // row; the reservation must be identified by its unique ID instead.
+  const fixedMs = Date.now();
+  const fixedIso = new Date(fixedMs).toISOString();
+  const olderIso = new Date(fixedMs - 60000).toISOString();
+  const insert = env.DB._db.prepare(
+    "INSERT INTO login_attempts (id, email, ip_hash, success, created_at) VALUES (?, ?, ?, 0, ?)",
+  );
+  insert.run("older-failure", "admin@example.com", "old-ip-hash", olderIso);
+  insert.run("same-ms-attacker", "admin@example.com", "attacker-ip-hash", fixedIso);
+
+  const RealDate = Date;
+  class FixedDate extends RealDate {
+    constructor(...args) {
+      super(...(args.length ? args : [fixedMs]));
+    }
+    static now() {
+      return fixedMs;
+    }
+  }
+  globalThis.Date = FixedDate;
+  let res;
+  try {
+    res = await handleRequest(request("/api/login", {
+      method: "POST",
+      headers: { "cf-connecting-ip": "198.51.100.9" },
+      body: { email: "admin@example.com", password: "admin-password-1" },
+    }), env);
+  } finally {
+    globalThis.Date = RealDate;
+  }
+  assert.equal(res.status, 200);
+  // The strictly older failure and the owner's own reservation are gone;
+  // the attacker's same-millisecond reservation must survive.
+  const rows = env.DB._db.prepare("SELECT id FROM login_attempts ORDER BY id").all();
+  assert.deepEqual(rows.map((r) => r.id), ["same-ms-attacker"]);
 });

@@ -102,13 +102,19 @@ async function clientIpHash(request) {
 // counter check and then race past the limit — in-flight attempts already
 // count. The reservation row doubles as the failure record if verification
 // fails, so a failed login still writes exactly one row and a blocked
-// attempt writes nothing. A successful login deletes the email's failure
-// rows up to its own reservation (one extra write), which also removes the
-// reservation itself; reservations made after it (e.g. a parallel attack)
-// are kept so success cannot reset an ongoing attack's counters.
+// attempt writes nothing. On success, clearLoginFailures deletes the
+// attempt's own reservation row by its unique reservation ID, plus failure
+// rows strictly older than the reservation. Rows sharing the reservation's
+// exact millisecond are kept: at that granularity a concurrent attacker's
+// reservation cannot be told apart from a just-past failure, and deleting
+// by timestamp alone (created_at <= reservation time) would erase parallel
+// reservations made in the same millisecond. Kept rows simply age out of
+// the 15-minute window, and a later successful login clears them once they
+// are strictly older than its reservation.
 async function reserveLoginAttempt(request, env, email) {
   const since = new Date(Date.now() - LOGIN_WINDOW_MINUTES * 60000).toISOString();
   const ipHash = await clientIpHash(request);
+  const id = crypto.randomUUID();
   const createdAt = nowIso();
   const result = await env.DB.prepare(
     `INSERT INTO login_attempts (id, email, ip_hash, success, created_at)
@@ -119,7 +125,7 @@ async function reserveLoginAttempt(request, env, email) {
        AND (SELECT COUNT(*) FROM login_attempts
              WHERE success = 0 AND created_at > ? AND ip_hash = ?)
              < ${LOGIN_MAX_FAILURES_PER_IP}`,
-  ).bind(crypto.randomUUID(), email, ipHash, createdAt,
+  ).bind(id, email, ipHash, createdAt,
     since, email, ipHash, since, ipHash).run();
   if (!result.meta || result.meta.changes !== 1) return null;
   // Delay is computed after reserving, counting this attempt, so a parallel
@@ -130,7 +136,7 @@ async function reserveLoginAttempt(request, env, email) {
      WHERE success = 0 AND created_at > ? AND email = ?`,
   ).bind(since, email).first();
   const excess = Math.max(0, (row.by_email || 0) - LOGIN_DELAY_THRESHOLD + 1);
-  return { createdAt, delayMs: Math.min(excess * 100, 1000) };
+  return { id, createdAt, delayMs: Math.min(excess * 100, 1000) };
 }
 
 function sleep(ms) {
@@ -145,10 +151,16 @@ async function maybeCleanupLoginAttempts(env) {
   }
 }
 
-async function clearLoginFailures(env, email, upToCreatedAt) {
+// Deletes exactly: (a) this attempt's own reservation row, identified by
+// its unique ID, and (b) failure rows strictly older than the reservation.
+// Other rows from the same millisecond are deliberately kept (see the
+// reservation comment above), so a successful login can never erase a
+// parallel reservation that happens to share its timestamp.
+async function clearLoginFailures(env, email, reservation) {
   await env.DB.prepare(
-    "DELETE FROM login_attempts WHERE email = ? AND success = 0 AND created_at <= ?",
-  ).bind(email, upToCreatedAt).run();
+    `DELETE FROM login_attempts
+     WHERE email = ? AND success = 0 AND (id = ? OR created_at < ?)`,
+  ).bind(email, reservation.id, reservation.createdAt).run();
 }
 
 async function currentUser(request, env) {
@@ -323,7 +335,7 @@ export async function handleRequest(request, env) {
       await maybeCleanupLoginAttempts(env);
       return error("メールアドレスかパスワードが正しくありません", 401);
     }
-    await clearLoginFailures(env, email, reservation.createdAt);
+    await clearLoginFailures(env, email, reservation);
     // Transparently upgrade older hashes to the current iteration count.
     if (storedIterations(user.password_hash) < PBKDF2_ITERATIONS) {
       await env.DB.prepare("UPDATE users SET password_hash = ? WHERE id = ?")
